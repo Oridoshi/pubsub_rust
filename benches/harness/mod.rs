@@ -5,11 +5,10 @@
 pub mod netem;
 
 use pubsub::client::CliOpt;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use pubsub::common::PubSubMessage;
 use pubsub::server::ServOpt;
 use pubsub::{PSClient, PSServer};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Port dédié aux benchs (différent de celui de serv-test : 4433).
@@ -79,15 +78,9 @@ pub async fn connect_client(addr: SocketAddr, cert: PathBuf) -> PSClient {
 /// Crée un topic, s'y abonne, et vérifie qu'un message fait bien l'aller-retour
 /// (si ce n'est pas le cas, mieux vaut planter ici que mesurer n'importe quoi).
 pub async fn setup_topic(client: &PSClient, topic: &str, reliable: bool) {
-    client
-        .send_message(PubSubMessage::CreateTopic(topic.into(), reliable))
-        .await
-        .unwrap();
-    client
-        .send_message(PubSubMessage::Subscribe(topic.into()))
-        .await
-        .unwrap();
-    roundtrip(client, topic, b"warmup").await;
+    client.create_topic(topic, reliable).await.unwrap();
+    client.subscribe(topic).await.unwrap();
+    roundtrip(client, topic, b"warmup", reliable).await;
 }
 
 /// Charge utile de `size` octets. Le client rejette l'UTF-8 invalide, donc on n'envoie que des 'x'.
@@ -96,10 +89,14 @@ pub fn payload(size: usize) -> Vec<u8> {
 }
 
 pub async fn publish(client: &PSClient, topic: &str, payload: &[u8]) {
+    client.publish(topic, payload.to_vec()).await.expect("publish");
+}
+
+pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) {
     client
-        .send_message(PubSubMessage::Publish(topic.to_string(), payload.to_vec()))
+        .publish_unreliable(topic, payload.to_vec())
         .await
-        .expect("publish");
+        .expect("publish_unreliable");
 }
 
 /// Attend qu'un message arrive dans l'inbox du client, puis le retire.
@@ -120,9 +117,14 @@ pub async fn wait_one(client: &PSClient, topic: &str) -> Vec<u8> {
 }
 
 /// Un aller-retour complet : client -> serveur -> client (abonné au topic).
-pub async fn roundtrip(client: &PSClient, topic: &str, payload: &[u8]) -> Duration {
+/// Utilise `publish` si `reliable == true`, ou `publish_unreliable` (datagramme) sinon.
+pub async fn roundtrip(client: &PSClient, topic: &str, payload: &[u8], reliable: bool) -> Duration {
     let start = Instant::now();
-    publish(client, topic, payload).await;
+    if reliable {
+        publish(client, topic, payload).await;
+    } else {
+        publish_unreliable(client, topic, payload).await;
+    }
     let msg = wait_one(client, topic).await;
     let elapsed = start.elapsed();
     assert_eq!(msg.len(), payload.len(), "message reçu corrompu");

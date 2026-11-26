@@ -5,7 +5,7 @@ use bytes::Bytes;
 #[allow(unused)]
 pub(crate) const ALPN_PUBSUB: &[&[u8]] = &[b"pubsub/1"];
 
-pub enum PubSubMessage{//creer un bool qui répond au client sur ce qu'il fait (si sub le server répond avec un type sub et dit tu est bien sub ?)
+pub(crate) enum PubSubMessage{//creer un bool qui répond au client sur ce qu'il fait (si sub le server répond avec un type sub et dit tu est bien sub ?)
     CreateTopic(String, bool),
     Subscribe(String),
     Unsubscribe(String),

@@ -205,7 +205,7 @@ impl PSClient {
         }
     }
 
-    pub async fn send_message(&self, message: common::PubSubMessage) -> Result<()> {
+    async fn send_message(&self, message: common::PubSubMessage) -> Result<()> {
         if let Some(server) = &self.server {
             let data = message.serialize();
             let mut send = server.send.lock().await;
@@ -214,6 +214,36 @@ impl PSClient {
         } else {
             Err(anyhow!("Not connected to a server"))
         }
+    }
+    
+    async fn send_unreliable_message(&self, message: common::PubSubMessage) -> Result<()> {
+        if let Some(server) = &self.server {
+            let data = message.serialize();
+            common::send_unreliable_message(&server.connection, data)?;
+            Ok(())
+        } else {
+            Err(anyhow!("Not connected to a server"))
+        }
+    }
+    
+    pub async fn publish(&self, topic: &str, data: Vec<u8>) -> Result<()> {
+        self.send_message(common::PubSubMessage::Publish(topic.to_string(), data)).await
+    }
+    
+    pub async fn publish_unreliable(&self, topic: &str, data: Vec<u8>) -> Result<()> {
+        self.send_unreliable_message(common::PubSubMessage::Publish(topic.to_string(), data)).await
+    }
+    
+    pub async fn create_topic(&self, topic: &str, reliable: bool) -> Result<()> {
+        self.send_message(common::PubSubMessage::CreateTopic(topic.to_string(), reliable)).await
+    }
+    
+    pub async fn subscribe(&self, topic: &str) -> Result<()> {
+        self.send_message(common::PubSubMessage::Subscribe(topic.to_string())).await
+    }
+    
+    pub async fn unsubscribe(&self, topic: &str) -> Result<()> {
+        self.send_message(common::PubSubMessage::Unsubscribe(topic.to_string())).await
     }
 }
 

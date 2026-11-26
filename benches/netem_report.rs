@@ -16,7 +16,6 @@ mod harness;
 use harness::netem::{NetProfile, spawn_proxy};
 use hdrhistogram::Histogram;
 use pubsub::PSClient;
-use pubsub::common::PubSubMessage;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -152,17 +151,11 @@ async fn run_profile(
     // --- 2) Création des topics par le client 0, puis confirmation avant les Subscribe ---
     // Sans cette confirmation, un Subscribe d'un autre client pourrait arriver avant CreateTopic.
     for (topic, reliable) in [(&rel, true), (&dgr, false)] {
-        clients[0]
-            .send_message(PubSubMessage::CreateTopic(topic.clone(), reliable))
-            .await
-            .unwrap();
-        clients[0]
-            .send_message(PubSubMessage::Subscribe(topic.clone()))
-            .await
-            .unwrap();
+        clients[0].create_topic(topic, reliable).await.unwrap();
+        clients[0].subscribe(topic).await.unwrap();
     }
     seq += 1;
-    publish_seq(&clients[0], &rel, seq, PAYLOAD).await;
+    publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
     assert!(
         wait_seq(&clients[0], &rel, seq, Duration::from_secs(30)).await.is_some(),
         "{name} : setup client 0 échoué"
@@ -175,8 +168,8 @@ async fn run_profile(
         let rel = rel.clone();
         let dgr = dgr.clone();
         sub_set.spawn(async move {
-            c.send_message(PubSubMessage::Subscribe(rel)).await.unwrap();
-            c.send_message(PubSubMessage::Subscribe(dgr)).await.unwrap();
+            c.subscribe(&rel).await.unwrap();
+            c.subscribe(&dgr).await.unwrap();
         });
     }
     while let Some(res) = sub_set.join_next().await {
@@ -188,7 +181,7 @@ async fn run_profile(
     let mut all_ready = false;
     for _ in 0..10 {
         seq += 1;
-        publish_seq(&clients[0], &rel, seq, PAYLOAD).await;
+        publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
         let (_, failed) =
             wait_all_seq(&clients, &rel, seq, Instant::now(), Duration::from_secs(5)).await;
         if failed == 0 {
@@ -201,7 +194,7 @@ async fn run_profile(
     // Échauffement court pour stabiliser les estimations RTT de QUIC sur toutes les connexions
     for _ in 0..5 {
         seq += 1;
-        publish_seq(&clients[0], &rel, seq, PAYLOAD).await;
+        publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
         wait_all_seq(&clients, &rel, seq, Instant::now(), Duration::from_secs(15)).await;
     }
 
@@ -210,7 +203,7 @@ async fn run_profile(
     for _ in 0..RELIABLE_MSGS {
         seq += 1;
         let start = Instant::now();
-        publish_seq(&clients[0], &rel, seq, PAYLOAD).await;
+        publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
         let (durations, failed) =
             wait_all_seq(&clients, &rel, seq, start, Duration::from_secs(15)).await;
         for d in durations {
@@ -220,13 +213,13 @@ async fn run_profile(
     }
     row.reliable = Some(h);
 
-    // --- 4) Datagrammes (fan-out 1 -> N) ---
+    // --- 4) Datagrammes (fan-out 1 -> N, non fiable à la montée ET à la descente) ---
     let dgram_timeout = (Duration::from_millis(200) + rtt * 2).max(Duration::from_millis(300));
     let mut h = new_histogram();
     for _ in 0..DGRAM_MSGS {
         seq += 1;
         let start = Instant::now();
-        publish_seq(&clients[0], &dgr, seq, PAYLOAD).await;
+        publish_seq(&clients[0], &dgr, seq, PAYLOAD, false).await;
         let (durations, lost) =
             wait_all_seq(&clients, &dgr, seq, start, dgram_timeout).await;
         for d in durations {
@@ -242,7 +235,7 @@ async fn run_profile(
     let start = Instant::now();
     for _ in 0..BURST {
         seq += 1;
-        publish_seq(&clients[0], &rel, seq, BURST_SIZE).await;
+        publish_seq(&clients[0], &rel, seq, BURST_SIZE, true).await;
     }
     if wait_all_count(&clients, &rel, first, BURST, Duration::from_secs(60)).await {
         row.burst = Some(start.elapsed());
@@ -262,13 +255,17 @@ async fn run_profile(
 // Messages numérotés et attentes parallèles sur N clients
 // ---------------------------------------------------------------------------
 
-async fn publish_seq(client: &PSClient, topic: &str, seq: u64, size: usize) {
+async fn publish_seq(client: &PSClient, topic: &str, seq: u64, size: usize, reliable: bool) {
     let mut payload = format!("{seq:010}").into_bytes();
     payload.resize(size.max(10), b'x');
-    client
-        .send_message(PubSubMessage::Publish(topic.to_string(), payload))
-        .await
-        .expect("publish");
+    if reliable {
+        client.publish(topic, payload).await.expect("publish");
+    } else {
+        client
+            .publish_unreliable(topic, payload)
+            .await
+            .expect("publish_unreliable");
+    }
 }
 
 fn seq_of(msg: &[u8]) -> u64 {

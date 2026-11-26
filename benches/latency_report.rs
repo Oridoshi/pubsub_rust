@@ -26,24 +26,24 @@ fn main() {
         );
         println!("{}", "-".repeat(84));
 
-        for (mode, topic, size) in [
-            ("reliable", "lat_reliable", 16usize),
-            ("reliable", "lat_reliable", 1024),
-            ("reliable", "lat_reliable", 16384),
-            ("unreliable", "lat_unreliable", 16),
-            ("unreliable", "lat_unreliable", 1024),
+        for (mode, topic, reliable, size) in [
+            ("reliable", "lat_reliable", true, 16usize),
+            ("reliable", "lat_reliable", true, 1024),
+            ("reliable", "lat_reliable", true, 16384),
+            ("unreliable", "lat_unreliable", false, 16),
+            ("unreliable", "lat_unreliable", false, 1024),
         ] {
             let payload = harness::payload(size);
 
             // échauffement : non enregistré
             for _ in 0..WARMUP {
-                harness::roundtrip(&client, topic, &payload).await;
+                harness::roundtrip(&client, topic, &payload, reliable).await;
             }
 
             // histogramme en nanosecondes, de 1 ns à 60 s, 3 chiffres significatifs
             let mut h = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
             for _ in 0..SAMPLES {
-                let d = harness::roundtrip(&client, topic, &payload).await;
+                let d = harness::roundtrip(&client, topic, &payload, reliable).await;
                 h.saturating_record(d.as_nanos() as u64);
             }
 
