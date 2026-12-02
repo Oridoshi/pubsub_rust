@@ -42,15 +42,9 @@ pubsub/
 
 ## Démarrage rapide
 
-### 1. Installer le fournisseur crypto (une fois dans `main`)
+> **Fournisseur crypto (`rustls`) :** par défaut, `ring` est installé automatiquement dans `PSClient::create_and_connect` (`src/client.rs`). Si vous souhaitez utiliser un autre fournisseur crypto, installez-le avant l'appel (ou modifiez la première ligne de `create_and_connect`).
 
-```rust
-rustls::crypto::ring::default_provider()
-    .install_default()
-    .expect("failed to install crypto provider");
-```
-
-### 2. Générer un certificat auto-signé (développement)
+### 1. Générer un certificat auto-signé (développement)
 
 ```rust
 let (cert_path, key_path) = PSServer::create_certificate(None, None)?;
@@ -59,7 +53,7 @@ let (cert_path, key_path) = PSServer::create_certificate(None, None)?;
 Les fichiers sont créés dans le dossier local de données de l'application (sous-dossier `tls`).
 La fonction ne les écrase jamais s'ils existent déjà. Le certificat généré est valide pour `localhost`.
 
-### 3. Lancer le serveur
+### 2. Lancer le serveur
 
 ```rust
 use pubsub::server::ServOpt;
@@ -76,11 +70,10 @@ server.start(ServOpt {
 }).await?;
 ```
 
-### 4. Connecter un client et échanger des messages
+### 3. Connecter un client et échanger des messages
 
 ```rust
 use pubsub::client::CliOpt;
-use pubsub::common::PubSubMessage;
 use pubsub::PSClient;
 
 let mut client = PSClient::new();
@@ -92,9 +85,12 @@ client.create_and_connect(CliOpt {
 }).await?;
 
 // Créer un topic fiable, s'abonner et publier
-client.send_message(PubSubMessage::CreateTopic("chat".into(), true)).await?;
-client.send_message(PubSubMessage::Subscribe("chat".into())).await?;
-client.send_message(PubSubMessage::Publish("chat".into(), b"Hello!".to_vec())).await?;
+client.create_topic("chat", true).await?;
+client.subscribe("chat").await?;
+client.publish("chat", b"Hello!".to_vec()).await?;
+
+// Pour un topic non fiable (datagramme QUIC) :
+// client.publish_unreliable("positions", b"...".to_vec()).await?;
 
 // Lire le message reçu (attente asynchrone sans bloquer le CPU)
 let msg = client.recv("chat").await;
@@ -102,7 +98,8 @@ let msg = client.recv("chat").await;
 // Ou lecture non bloquante :
 // let maybe_msg = client.try_recv("chat").await;
 
-// Fermeture propre de la connexion
+// Se désabonner puis fermer proprement la connexion
+client.unsubscribe("chat").await?;
 client.close();
 ```
 
@@ -158,9 +155,8 @@ En cours de développement, en vue d'une intégration dans un jeu multijoueur.
 
 - [x] Serveur : connexions QUIC, gestion des topics, abonnements, diffusion fan-out
 - [x] Messages fiables (streams) et non fiables (datagrammes) côté serveur et client
-- [x] Client : envoi de commandes (`send_message`), réception (`recv`, `try_recv`), fermeture (`close`)
+- [x] Client : méthodes dédiées (`create_topic`, `subscribe`, `unsubscribe`, `publish`, `publish_unreliable`), réception (`recv`, `try_recv`), fermeture (`close`)
 - [x] Suite de benchmarks (Criterion, histogrammes HDR, émulateur réseau multi-clients)
-- [ ] Méthodes dédiées côté client (`create_topic`, `subscribe`, `unsubscribe`, `publish`)
 - [ ] Réponses du serveur (`Ack` / `Error`)
 - [ ] Refuser les `Publish` par datagramme sur un topic fiable
 - [ ] Supporter les charges binaires arbitraires côté client (actuellement validation UTF-8)
