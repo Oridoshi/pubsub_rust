@@ -63,6 +63,9 @@ impl PSClient {
 
     ///Ouvre la connexion avec le serveur et ouvre un stream de communication. Le serveur doit être en écoute sur l'adresse et le port spécifiés.
     pub async fn create_and_connect(&mut self, option: CliOpt) -> Result<()> {
+        //type cryptographique par défaut pour rustls
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
         let url = option.url_server;
         let url_host = url.host_str().ok_or_else(|| anyhow!("URL sans hôte"))?;
         let url_host = url_host.trim_start_matches('[').trim_end_matches(']').to_string();
@@ -77,7 +80,7 @@ impl PSClient {
         if let Some(ca_path) = option.cert {
             roots.add(CertificateDer::from(fs::read(ca_path)?))?;
         } else {
-            let dirs = directories_next::ProjectDirs::from("org", "orga", "pubsub").unwrap();
+            let dirs = directories_next::ProjectDirs::from("org", "orga", "pubsub").ok_or_else(|| anyhow!("dossier de données introuvable"))?;
             match fs::read(dirs.data_local_dir().join("tls").join("cert.der")) {
                 Ok(cert) => {
                     roots.add(CertificateDer::from(cert))?;
