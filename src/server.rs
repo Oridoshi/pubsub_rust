@@ -54,6 +54,8 @@ pub struct ServOpt {
     pub key: PathBuf,
     pub cert: PathBuf,
     pub stateless_retry: bool,
+
+    /// The address to listen on. If None, the server will not listen for incoming connections.
     pub listen: SocketAddr,
     pub block: Option<SocketAddr>,
     pub connection_limit: Option<usize>,
@@ -78,7 +80,7 @@ impl PSServer {
     pub async fn start(&self, options: ServOpt) -> Result<()> {
         //type cryptographique par défaut pour rustls
         let _ = rustls::crypto::ring::default_provider().install_default();
-        
+
         let (cert, key) = Self::get_key_and_cert(&options.cert, &options.key)?;
 
         let mut server_crypto = rustls::ServerConfig::builder()
@@ -98,7 +100,7 @@ impl PSServer {
 
         let endpoint = quinn::Endpoint::server(server_config, options.listen)
             .context("failed to create server endpoint")?;
-        eprintln!("listening on {}", endpoint.local_addr()?);
+        info!("listening on {}", endpoint.local_addr()?);
 
         while let Some(conn) = endpoint.accept().await {
             if options
@@ -156,7 +158,31 @@ impl PSServer {
 
         Ok((cert, key))
     }
-    /// SI PAS DE CERTIFICAT ET DE CLE, CREER UN CERTIFICAT ET UNE CLE
+
+    /// Crée un certificat auto-signé et sa clé privée.
+    ///
+    /// Si aucun chemin n'est fourni, les fichiers sont écrits dans le dossier
+    /// de données de l'application (sous-dossier `tls`).
+    ///
+    /// # Arguments
+    ///
+    /// * `cert_path` - chemin du certificat, ou `None` pour le chemin par défaut
+    /// * `key_path` - chemin de la clé privée, ou `None` pour le chemin par défaut
+    ///
+    /// # Returns
+    ///
+    /// Les chemins `(certificat, clé)` des fichiers utilisés.
+    ///
+    /// # Errors
+    ///
+    /// Renvoie une erreur si un seul des deux fichiers existe, ou si
+    /// l'écriture sur le disque échoue.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// let (cert_path, key_path) = PSServer::create_certificate(None, None)?;
+    /// ```
     pub fn create_certificate(cert_path: Option<PathBuf>, key_path: Option<PathBuf>) -> Result<(PathBuf,PathBuf)> {
         let default_dir = || -> Result<PathBuf> {
             let dirs = directories_next::ProjectDirs::from("org", "orga", "pubsub")
