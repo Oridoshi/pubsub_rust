@@ -62,11 +62,11 @@ impl PSClient {
     }
 
     ///Ouvre la connexion avec le serveur et ouvre un stream de communication. Le serveur doit être en écoute sur l'adresse et le port spécifiés.
-    pub async fn create_and_connect(&mut self, option: CliOpt) -> Result<()> {
+    pub async fn create_and_connect(&mut self, options: CliOpt) -> Result<()> {
         //type cryptographique par défaut pour rustls
         let _ = rustls::crypto::ring::default_provider().install_default();
 
-        let url = option.url_server;
+        let url = options.url_server;
         let url_host = url.host_str().ok_or_else(|| anyhow!("URL sans hôte"))?;
         let url_host = url_host.trim_start_matches('[').trim_end_matches(']').to_string();
         let remote = (url_host.clone(), url.port().unwrap_or(4433))
@@ -75,9 +75,9 @@ impl PSClient {
             .ok_or_else(|| anyhow!("Could not resolve address"))?;
 
         //certificate handling
-        let cert_name = option.server_name.unwrap_or(url_host);
+        let cert_name = options.server_name.unwrap_or(url_host);
         let mut roots = rustls::RootCertStore::empty();
-        if let Some(ca_path) = option.cert {
+        if let Some(ca_path) = options.cert {
             roots.add(CertificateDer::from(fs::read(ca_path)?))?;
         } else {
             let dirs = directories_next::ProjectDirs::from("org", "orga", "pubsub").ok_or_else(|| anyhow!("dossier de données introuvable"))?;
@@ -101,7 +101,7 @@ impl PSClient {
         client_crypto.alpn_protocols = common::ALPN_PUBSUB.iter().map(|&x| x.into()).collect();
 
         let client_config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
-        let mut endpoint = quinn::Endpoint::client(option.bind)?;
+        let mut endpoint = quinn::Endpoint::client(options.bind)?;
         endpoint.set_default_client_config(client_config);
 
         //connect to the server
