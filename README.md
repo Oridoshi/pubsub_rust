@@ -42,7 +42,7 @@ pubsub/
 
 ## Démarrage rapide
 
-> **Fournisseur crypto (`rustls`) :** par défaut, `ring` est installé automatiquement dans `PSClient::create_and_connect` (`src/client.rs`). Si vous souhaitez utiliser un autre fournisseur crypto, installez-le avant l'appel (ou modifiez la première ligne de `create_and_connect`).
+> **Fournisseur crypto (`rustls`) :** par défaut, `ring` est installé automatiquement dans `PSServer::start` (`src/server.rs`) et `PSClient::create_and_connect` (`src/client.rs`). Si vous souhaitez utiliser un autre fournisseur crypto, installez-le avant ces appels (ou modifiez la première ligne de ces méthodes).
 
 ### 1. Générer un certificat auto-signé (développement)
 
@@ -101,6 +101,26 @@ let msg = client.recv("chat").await;
 // Se désabonner puis fermer proprement la connexion
 client.unsubscribe("chat").await?;
 client.close();
+```
+
+### Logs (optionnel)
+
+La bibliothèque émet ses logs via [`tracing`](https://docs.rs/tracing) et n'initialise pas de *subscriber* global elle-même. Pour afficher les logs dans votre application, initialisez un *subscriber* au démarrage (par exemple avec `tracing-subscriber` et la feature `env-filter`) :
+
+```rust
+tracing_subscriber::fmt()
+    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    .init();
+```
+
+Vous pouvez ensuite contrôler le niveau de logs avec la variable d'environnement `RUST_LOG` (par défaut, sans `RUST_LOG`, seuls les niveaux configurés ou rien ne s'affiche selon le filtre) :
+
+```bash
+# Linux / macOS
+RUST_LOG=pubsub=info cargo run
+
+# Windows (PowerShell)
+$env:RUST_LOG="pubsub=info"; cargo run
 ```
 
 ## Protocole

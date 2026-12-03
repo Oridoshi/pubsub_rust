@@ -63,6 +63,11 @@ pub struct ServOpt {
 
 type Topics = Arc<tokio::sync::Mutex<HashMap<String, Topic>>>;
 
+/// Serveur pub/sub QUIC gérant les connexions clients, les topics et la diffusion des messages.
+///
+/// # Logs
+///
+/// Les logs sont émis via [`tracing`] (voir la documentation de la crate [`crate`] pour les activer).
 #[derive(Clone)]
 pub struct PSServer {
     topics: Topics, //hashmap of topics with name as key and topic as value

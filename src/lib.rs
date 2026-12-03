@@ -1,3 +1,17 @@
+//! Bibliothèque de publication/abonnement (pub/sub) asynchrone au-dessus de QUIC.
+//!
+//! # Logs
+//!
+//! Cette bibliothèque émet ses logs via [`tracing`] et n'initialise pas de *subscriber*
+//! global elle-même. Pour afficher les logs côté application, initialisez par exemple
+//! `tracing-subscriber` au démarrage (avec la variable d'environnement `RUST_LOG`) :
+//!
+//! ```no_run
+//! tracing_subscriber::fmt()
+//!     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+//!     .init();
+//! ```
+
 pub mod common;           // privé : interne à la lib
 pub mod client;       // public : utilisable de l'extérieur
 pub mod server;
