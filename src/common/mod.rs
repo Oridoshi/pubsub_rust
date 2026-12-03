@@ -71,20 +71,20 @@ impl ClientMessage {
             ClientMessage::CreateTopic(request_id, topic, reliable) => {
                 let mut data = vec![0u8]; // 0 for CreateTopic
                 data.extend_from_slice(&request_id.to_be_bytes());
-                data.extend_from_slice(topic.as_bytes());
+                data.extend_from_slice(topic.as_str().as_bytes());
                 data.push(if *reliable { 1 } else { 0 }); // 1 for reliable, 0 for unreliable
                 data
             }
             ClientMessage::Subscribe(request_id, topic) => {
                 let mut data = vec![1u8]; // 1 for Subscribe
                 data.extend_from_slice(&request_id.to_be_bytes());
-                data.extend_from_slice(topic.as_bytes());
+                data.extend_from_slice(topic.as_str().as_bytes());
                 data
             }
             ClientMessage::Unsubscribe(request_id, topic) => {
                 let mut data = vec![2u8]; // 2 for Unsubscribe
                 data.extend_from_slice(&request_id.to_be_bytes());
-                data.extend_from_slice(topic.as_bytes());
+                data.extend_from_slice(topic.as_str().as_bytes());
                 data
             }
             ClientMessage::Publish(request_id, payload) => {
@@ -180,7 +180,7 @@ pub(crate) enum ServerMessage {
 }
 
 pub(crate) trait ServerMessageHandler {
-    async fn on_welcome(&self, topic: TopicName, reliable: bool) -> Result<(), String>;
+    async fn on_welcome(&self, client_id: u64) -> Result<(), String>;
     async fn on_ack(&self, request_id: u32) -> Result<(), String>;
     async fn on_error(&self, request_id: u32, topic: String) -> Result<(), String>;
     async fn on_publish(&self, topic: TopicName, message: Vec<u8>) -> Result<(), String>;
@@ -191,12 +191,12 @@ impl ServerMessage {
         match self {
             ServerMessage::Welcome(id) => {
                 let mut data = vec![0u8]; // 0 for CreateTopic
-                data.extend_from_slice(id.as_bytes());
+                data.extend_from_slice(id.to_be_bytes().as_ref());
                 data
             }
             ServerMessage::Ack(request_id) => {
                 let mut data = vec![1u8]; // 1 for Subscribe
-                data.extend_from_slice(request_id.as_bytes());
+                data.extend_from_slice(request_id.to_be_bytes().as_ref());
                 data
             }
             ServerMessage::Error(request_id, topic) => {
@@ -260,7 +260,7 @@ impl ServerMessage {
 
     pub async fn handle_message<H: ServerMessageHandler>(&self, handler: &H)-> Result<(), String> {
         match self {
-            ServerMessage::Welcome(id) => handler.on_welcome(TopicName::new("default")?, true).await, // Placeholder
+            ServerMessage::Welcome(id) => handler.on_welcome(*id).await,
             ServerMessage::Ack(request_id) => handler.on_ack(*request_id).await,
             ServerMessage::Error(request_id, topic) => handler.on_error(*request_id, topic.clone()).await,
             ServerMessage::Publish(payload) => handler.on_publish(payload.topic.clone(), payload.data.clone()).await,

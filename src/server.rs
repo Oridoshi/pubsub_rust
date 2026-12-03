@@ -282,6 +282,8 @@ impl PSServer {
                 t.subscribers.retain(|c| c.connection.stable_id() != id);
                 let was_subscribed = t.subscribers.len() != before;
                 let remove = was_subscribed && t.subscribers.is_empty();
+                
+                let name = name.as_str();
                 if remove { info!("Topic {name} supprimé : plus d'abonnés"); }
                 !remove
             });
@@ -389,10 +391,10 @@ impl PSServer {
         if let Some(t) = topics.get(&topic) {
             if t.subscribers.is_empty() {
                 topics.remove(&topic);
-                info!("Topic {} deleted because it has no subscribers", topic);
+                info!("Topic {} deleted because it has no subscribers", topic.as_str());
                 Ok(())
             } else {
-                info!("Topic {} not deleted because it has subscribers", topic);
+                info!("Topic {} not deleted because it has subscribers", topic.as_str());
                 Ok(())
             }
         } else {
@@ -450,7 +452,7 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
             let id = self.client.connection.stable_id();
             if !t.subscribers.iter().any(|c| c.connection.stable_id() == id) { t.subscribers.push(Arc::clone(&self.client)) };
 
-            info!("Client {} subscribed to topic {}", id, topic);
+            info!("Client {} subscribed to topic {}", id, topic.as_str());
             Ok(())
         } else {
             Err(format!("Topic {} does not exist", topic.as_str()))
@@ -461,7 +463,7 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
         let mut topics = self.server.topics.lock().await;
         if let Some(t) = topics.get_mut(&topic) && t.subscribers.iter().any(|c| c.connection.stable_id() == self.client.connection.stable_id()) {
             t.subscribers.retain(|c| c.connection.stable_id() != self.client.connection.stable_id());
-            info!("Client {} unsubscribed from topic {}", self.client.connection.stable_id(), topic);
+            info!("Client {} unsubscribed from topic {}", self.client.connection.stable_id(), topic.as_str());
 
             drop(topics);
             self.server.delete_topic(topic).await?;
