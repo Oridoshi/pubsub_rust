@@ -332,13 +332,12 @@ impl ServerMessageHandler for ServerMessageHandlerImpl {
 
 
     async fn on_publish(&self, topic: TopicName, message: Vec<u8>) -> std::result::Result<(), String> {
-        let data = String::from_utf8(message.clone()).map_err(|e| format!("Invalid UTF-8 message: {}", e))?;
-        info!("Received message on topic {}: {}", topic.as_str(), data);
+        info!("Received {} bytes on topic {}", message.len(), topic.as_str());
 
         self.client.topics.lock().await.entry(topic.clone()).or_insert(Topic {
             name: topic.clone(),
             inbox: VecDeque::new(),
-        }).inbox.push_back(message.clone());
+        }).inbox.push_back(message);
         self.client.notify.notify_waiters();
 
         Ok(())
