@@ -76,6 +76,9 @@ impl PSServer {
     }
 
     pub async fn start(&self, options: ServOpt) -> Result<()> {
+        //type cryptographique par défaut pour rustls
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        
         let (cert, key) = Self::get_key_and_cert(&options.cert, &options.key)?;
 
         let mut server_crypto = rustls::ServerConfig::builder()
