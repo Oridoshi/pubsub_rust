@@ -109,18 +109,21 @@ La bibliothèque émet ses logs via [`tracing`](https://docs.rs/tracing) et n'in
 
 ```rust
 tracing_subscriber::fmt()
-    .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    .with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("pubsub=info")),
+    )
     .init();
 ```
 
-Vous pouvez ensuite contrôler le niveau de logs avec la variable d'environnement `RUST_LOG` (par défaut, sans `RUST_LOG`, seuls les niveaux configurés ou rien ne s'affiche selon le filtre) :
+Par défaut, les logs de niveau `info` de `pubsub` s'affichent. Vous pouvez surcharger ce niveau avec la variable d'environnement `RUST_LOG` :
 
 ```bash
 # Linux / macOS
-RUST_LOG=pubsub=info cargo run
+RUST_LOG=pubsub=debug cargo run
 
 # Windows (PowerShell)
-$env:RUST_LOG="pubsub=info"; cargo run
+$env:RUST_LOG="pubsub=debug"; cargo run
 ```
 
 ## Protocole
