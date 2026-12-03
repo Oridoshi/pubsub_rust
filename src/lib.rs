@@ -15,6 +15,8 @@
 //!        .init();
 //! ```
 
+pub use common::TopicName;
+
 pub mod common;           // privé : interne à la lib
 pub mod client;       // public : utilisable de l'extérieur
 pub mod server;

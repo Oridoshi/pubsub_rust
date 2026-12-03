@@ -239,7 +239,7 @@ impl PSClient {
         }
     }
     
-    async fn send_unreliable_message(&self, message: common::ServerMessage) -> Result<()> {
+    async fn send_unreliable_message(&self, message: common::ClientMessage) -> Result<()> {
         if let Some(server) = &self.server {
             let data = message.serialize();
             common::send_unreliable_message(&server.connection, data)?;
@@ -264,12 +264,17 @@ impl PSClient {
     }
     
     pub async fn publish_unreliable(&self, topic: &TopicName, data: Vec<u8>) -> Result<()> {
+        let request_id = {
+            let mut id_lock = self.request_id.lock().await;
+            *id_lock += 1;
+            *id_lock
+        };
         let payload = common::PublishPayload {
             topic: topic.clone(),
             data,
         };
 
-        self.send_unreliable_message(common::ServerMessage::Publish(payload)).await
+        self.send_unreliable_message(common::ClientMessage::Publish(request_id, payload)).await
     }
     
     pub async fn create_topic(&self, topic: &TopicName, reliable: bool) -> Result<()> {
@@ -320,7 +325,7 @@ impl ServerMessageHandler for ServerMessageHandlerImpl {
 
     async fn on_error(&self, request_id: u32, topic: String) -> std::result::Result<(), String> {
         error!("Received error for request ID: {}, topic: {}", request_id, topic);
-        Err(format!("Error for request ID: {}, topic: {}", request_id, topic))
+        Ok(())
     }
 
     ///print the message received from the server

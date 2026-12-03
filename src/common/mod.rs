@@ -167,6 +167,7 @@ impl ClientMessage {
         }
     }
 }
+//TODO: ajouté un bit au début ou a la fin du message pour savoir si veux être acknowledgé ou pas, pour les messages publish. Si le bit est à 1, le serveur répondra par un ack, sinon, il ne répondra pas. Cela permet de ne pas surcharger le serveur avec des acks pour les messages publish qui n'ont pas besoin d'être confirmés.
 
 //------------------------//
 // SERVER MESSAGES
@@ -248,7 +249,7 @@ impl ServerMessage {
                     return Err("Invalid Publish message".to_string());
                 }
                 let sep = data[1..].iter().position(|&x| x == 0).ok_or("Missing separator")? + 5;
-                let topic = String::from_utf8(data[5..sep].to_vec()).map_err(|e| e.to_string())?;
+                let topic = String::from_utf8(data[1..sep].to_vec()).map_err(|e| e.to_string())?;
                 let message = data[sep + 1..].to_vec();
 
                 let payload = PublishPayload { topic: TopicName::new(topic)?, data: message };
