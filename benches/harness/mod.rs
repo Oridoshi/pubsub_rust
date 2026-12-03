@@ -92,7 +92,7 @@ pub fn payload(size: usize) -> Vec<u8> {
 
 pub async fn publish(client: &PSClient, topic: &str, payload: &[u8]) {
     let t = TopicName::new(topic).expect("topic valide");
-    client.publish(&t, payload.to_vec()).await.expect("publish");
+    client.publish(&t, payload.to_vec(), false).await.expect("publish");
 }
 
 pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) {

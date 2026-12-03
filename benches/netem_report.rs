@@ -260,7 +260,7 @@ async fn publish_seq(client: &PSClient, topic: &TopicName, seq: u64, size: usize
     let mut payload = format!("{seq:010}").into_bytes();
     payload.resize(size.max(10), b'x');
     if reliable {
-        client.publish(topic, payload).await.expect("publish");
+        client.publish(topic, payload, false).await.expect("publish");
     } else {
         client
             .publish_unreliable(topic, payload)

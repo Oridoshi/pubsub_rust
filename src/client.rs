@@ -249,7 +249,7 @@ impl PSClient {
         }
     }
     
-    pub async fn publish(&self, topic: &TopicName, data: Vec<u8>) -> Result<()> {
+    pub async fn publish(&self, topic: &TopicName, data: Vec<u8>, ack: bool) -> Result<()> {
         let request_id = {
             let mut id_lock = self.request_id.lock().await;
             *id_lock += 1;
@@ -260,7 +260,7 @@ impl PSClient {
             data,
         };
 
-        self.send_message(common::ClientMessage::Publish(request_id, payload)).await
+        self.send_message(common::ClientMessage::Publish(request_id, ack, payload)).await
     }
     
     pub async fn publish_unreliable(&self, topic: &TopicName, data: Vec<u8>) -> Result<()> {
@@ -274,7 +274,7 @@ impl PSClient {
             data,
         };
 
-        self.send_unreliable_message(common::ClientMessage::Publish(request_id, payload)).await
+        self.send_unreliable_message(common::ClientMessage::Publish(request_id, false, payload)).await
     }
     
     pub async fn create_topic(&self, topic: &TopicName, reliable: bool) -> Result<()> {

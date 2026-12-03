@@ -52,7 +52,7 @@ pub(crate) enum ClientMessage {
     CreateTopic(u32, TopicName, bool),
     Subscribe(u32, TopicName),
     Unsubscribe(u32, TopicName),
-    Publish(u32, PublishPayload),
+    Publish(u32, bool, PublishPayload),
 }
 
 pub(crate) trait ClientMessageHandler {
@@ -87,12 +87,11 @@ impl ClientMessage {
                 data.extend_from_slice(topic.as_str().as_bytes());
                 data
             }
-            ClientMessage::Publish(request_id, payload) => {
+            ClientMessage::Publish(request_id, ack, payload) => {
                 let mut data = vec![3u8]; // 3 for Publish
                 data.extend_from_slice(&request_id.to_be_bytes());
-                data.extend_from_slice(payload.topic.as_str().as_bytes());
-                data.push(0); // separator between topic and message
-                data.extend_from_slice(payload.data.as_slice());
+                data.push(if *ack { 1 } else { 0 }); // 1 = ack demandé, 0 = pas d'ack
+                payload.serialize_into(&mut data);
                 data
             }
         }
@@ -133,17 +132,18 @@ impl ClientMessage {
                 Ok(ClientMessage::Unsubscribe(request_id, TopicName::new(topic)?))
             }
             3 => {
-                //separate request_id, topic, and message
-                if data.len() < 6 {
+                // [0]: tag, [1..5]: request_id, [5]: ack (0/1), [6..]: topic + \0 + data
+                if data.len() < 7 {
                     return Err("Invalid Publish message".to_string());
                 }
                 let request_id = u32::from_be_bytes(data[1..5].try_into().map_err(|_| "Invalid request_id in Publish message".to_string())?);
-                let sep = data[5..].iter().position(|&x| x == 0).ok_or("Missing separator")? + 5;
-                let topic = String::from_utf8(data[5..sep].to_vec()).map_err(|e| e.to_string())?;
-                let message = data[sep + 1..].to_vec();
-
-                let payload = PublishPayload { topic: TopicName::new(topic)?, data: message };
-                Ok(ClientMessage::Publish(request_id, payload))
+                let ack = match data[5] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err("Invalid ack flag in Publish message".to_string()),
+                };
+                let payload = PublishPayload::deserialize(&data[6..])?;
+                Ok(ClientMessage::Publish(request_id, ack, payload))
             }
             _ => Err("Unknown message type".to_string()),
         }
@@ -154,7 +154,7 @@ impl ClientMessage {
             ClientMessage::CreateTopic(request_id, topic, reliable) => handler.on_create_topic(request_id.clone(), topic.clone(), *reliable).await,
             ClientMessage::Subscribe(request_id, topic) => handler.on_subscribe(request_id.clone(), topic.clone()).await,
             ClientMessage::Unsubscribe(request_id, topic) => handler.on_unsubscribe(request_id.clone(), topic.clone()).await,
-            ClientMessage::Publish(request_id, payload) => handler.on_publish(request_id.clone(), payload.topic.clone(), payload.data.clone()).await,
+            ClientMessage::Publish(request_id, _, payload) => handler.on_publish(request_id.clone(), payload.topic.clone(), payload.data.clone()).await,
         }
     }
 
@@ -166,8 +166,15 @@ impl ClientMessage {
             | ClientMessage::Publish(id, ..) => *id,
         }
     }
+
+    pub fn wants_ack(&self) -> bool {
+        match self {
+            ClientMessage::Publish(_, ack, _) => *ack,
+            _ => true,
+        }
+    }
 }
-//TODO: ajouté un bit au début ou a la fin du message pour savoir si veux être acknowledgé ou pas, pour les messages publish. Si le bit est à 1, le serveur répondra par un ack, sinon, il ne répondra pas. Cela permet de ne pas surcharger le serveur avec des acks pour les messages publish qui n'ont pas besoin d'être confirmés.
+
 
 //------------------------//
 // SERVER MESSAGES
@@ -243,18 +250,7 @@ impl ServerMessage {
                 let topic = String::from_utf8(data[5..].to_vec()).map_err(|e| e.to_string())?;
                 Ok(ServerMessage::Error(request_id, topic))
             }
-            3 => {
-                //separate request_id, topic, and message
-                if data.len() < 6 {
-                    return Err("Invalid Publish message".to_string());
-                }
-                let sep = data[1..].iter().position(|&x| x == 0).ok_or("Missing separator")? + 5;
-                let topic = String::from_utf8(data[1..sep].to_vec()).map_err(|e| e.to_string())?;
-                let message = data[sep + 1..].to_vec();
-
-                let payload = PublishPayload { topic: TopicName::new(topic)?, data: message };
-                Ok(ServerMessage::Publish(payload))
-            }
+            3 => Ok(ServerMessage::Publish(PublishPayload::deserialize(&data[1..])?)),
             _ => Err("Unknown message type".to_string()),
         }
     }

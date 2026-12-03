@@ -307,7 +307,7 @@ impl PSServer {
             let req_id = msg.request_id();
             match msg.handle_message(handler).await {
                 Ok(()) => {
-                    if req_id == 0 { continue; } // pas d'Ack pour les messages sans request_id
+                    if !msg.wants_ack() { continue; }
 
                     if let Err(e) = handler.server.send_ack(&handler.client, req_id).await {
                         error!("client {id} : échec de l'envoi de l'Ack : {e}");
