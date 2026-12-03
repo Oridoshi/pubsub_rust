@@ -5,6 +5,7 @@
 pub mod netem;
 
 use pubsub::client::CliOpt;
+use pubsub::common::TopicName;
 use pubsub::server::ServOpt;
 use pubsub::{PSClient, PSServer};
 use std::net::SocketAddr;
@@ -78,8 +79,9 @@ pub async fn connect_client(addr: SocketAddr, cert: PathBuf) -> PSClient {
 /// Crée un topic, s'y abonne, et vérifie qu'un message fait bien l'aller-retour
 /// (si ce n'est pas le cas, mieux vaut planter ici que mesurer n'importe quoi).
 pub async fn setup_topic(client: &PSClient, topic: &str, reliable: bool) {
-    client.create_topic(topic, reliable).await.unwrap();
-    client.subscribe(topic).await.unwrap();
+    let t = TopicName::new(topic).expect("topic valide");
+    client.create_topic(&t, reliable).await.unwrap();
+    client.subscribe(&t).await.unwrap();
     roundtrip(client, topic, b"warmup", reliable).await;
 }
 
@@ -89,12 +91,14 @@ pub fn payload(size: usize) -> Vec<u8> {
 }
 
 pub async fn publish(client: &PSClient, topic: &str, payload: &[u8]) {
-    client.publish(topic, payload.to_vec()).await.expect("publish");
+    let t = TopicName::new(topic).expect("topic valide");
+    client.publish(&t, payload.to_vec(), false).await.expect("publish");
 }
 
 pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) {
+    let t = TopicName::new(topic).expect("topic valide");
     client
-        .publish_unreliable(topic, payload.to_vec())
+        .publish_unreliable(&t, payload.to_vec())
         .await
         .expect("publish_unreliable");
 }
@@ -103,9 +107,10 @@ pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) 
 /// Attente active avec `yield_now` : on ne veut pas ajouter la granularité
 /// d'un `sleep` (~1 ms sous Windows) à des latences de l'ordre de 100 µs.
 pub async fn wait_one(client: &PSClient, topic: &str) -> Vec<u8> {
+    let t = TopicName::new(topic).expect("topic valide");
     let wait = async {
         loop {
-            if let Some(msg) = client.try_recv(topic).await {
+            if let Some(msg) = client.try_recv(&t).await {
                 return msg;
             }
             tokio::task::yield_now().await;

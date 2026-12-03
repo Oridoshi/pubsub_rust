@@ -16,6 +16,7 @@ mod harness;
 use harness::netem::{NetProfile, spawn_proxy};
 use hdrhistogram::Histogram;
 use pubsub::PSClient;
+use pubsub::common::TopicName;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -144,8 +145,8 @@ async fn run_profile(
     }
     row.connect = t.elapsed();
 
-    let rel = format!("{name}_rel");
-    let dgr = format!("{name}_dgr");
+    let rel = TopicName::new(format!("{name}_rel")).expect("topic valide");
+    let dgr = TopicName::new(format!("{name}_dgr")).expect("topic valide");
     let mut seq = 0u64;
 
     // --- 2) Création des topics par le client 0, puis confirmation avant les Subscribe ---
@@ -255,11 +256,11 @@ async fn run_profile(
 // Messages numérotés et attentes parallèles sur N clients
 // ---------------------------------------------------------------------------
 
-async fn publish_seq(client: &PSClient, topic: &str, seq: u64, size: usize, reliable: bool) {
+async fn publish_seq(client: &PSClient, topic: &TopicName, seq: u64, size: usize, reliable: bool) {
     let mut payload = format!("{seq:010}").into_bytes();
     payload.resize(size.max(10), b'x');
     if reliable {
-        client.publish(topic, payload).await.expect("publish");
+        client.publish(topic, payload, false).await.expect("publish");
     } else {
         client
             .publish_unreliable(topic, payload)
@@ -273,7 +274,7 @@ fn seq_of(msg: &[u8]) -> u64 {
 }
 
 /// Attend le message numéro `seq` sur un client ; renvoie l'instant d'arrivée.
-async fn wait_seq(client: &PSClient, topic: &str, seq: u64, timeout: Duration) -> Option<Instant> {
+async fn wait_seq(client: &PSClient, topic: &TopicName, seq: u64, timeout: Duration) -> Option<Instant> {
     let wait = async {
         loop {
             let msg = client.recv(topic).await;
@@ -288,7 +289,7 @@ async fn wait_seq(client: &PSClient, topic: &str, seq: u64, timeout: Duration) -
 /// Attend `seq` sur tous les clients en parallèle ; renvoie les latences reçues et le nb d'échecs.
 async fn wait_all_seq(
     clients: &[PSClient],
-    topic: &str,
+    topic: &TopicName,
     seq: u64,
     start: Instant,
     timeout: Duration,
@@ -296,7 +297,7 @@ async fn wait_all_seq(
     let mut set = JoinSet::new();
     for c in clients {
         let c = c.clone();
-        let topic = topic.to_string();
+        let topic = topic.clone();
         set.spawn(async move { wait_seq(&c, &topic, seq, timeout).await });
     }
     let mut durations = Vec::with_capacity(clients.len());
@@ -313,7 +314,7 @@ async fn wait_all_seq(
 /// Attend `count` messages (>= `first`) sur chacun des clients en parallèle.
 async fn wait_all_count(
     clients: &[PSClient],
-    topic: &str,
+    topic: &TopicName,
     first: u64,
     count: u64,
     timeout: Duration,
@@ -321,7 +322,7 @@ async fn wait_all_count(
     let mut set = JoinSet::new();
     for c in clients {
         let c = c.clone();
-        let topic = topic.to_string();
+        let topic = topic.clone();
         set.spawn(async move {
             let wait = async {
                 let mut got = 0;

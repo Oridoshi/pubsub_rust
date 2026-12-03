@@ -13,7 +13,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Incoming, RecvStream};
 use tracing::{error, info};
 use crate::common;
-use crate::common::MessageHandler;
+use crate::common::{ClientMessageHandler, TopicName};
 use tokio::sync::{mpsc};
 
 type Clients = Arc<tokio::sync::Mutex<HashMap<usize, Arc<Client>>>>;
@@ -43,27 +43,38 @@ impl Client {
 }
 
 struct Topic {
-    name: String,
+    name: TopicName,
     subscribers: Vec<Arc<Client>>,
     reliable: bool, // true if the topic is reliable, false if it is not
 
     tx_in: mpsc::Sender<Vec<u8>>,
 }
 
+/// Options de configuration pour démarrer un [`PSServer`] via [`PSServer::start`].
 pub struct ServOpt {
+    /// Chemin vers la clé privée TLS du serveur (format DER ou PEM).
     pub key: PathBuf,
+    /// Chemin vers le certificat TLS du serveur (format DER ou PEM).
     pub cert: PathBuf,
+    /// Active la validation d'adresse sans état (QUIC stateless retry) contre le spoofing.
     pub stateless_retry: bool,
-
-    /// The address to listen on. If None, the server will not listen for incoming connections.
+    /// Adresse IP et port d'écoute du serveur (ex. `"[::]:4433"` ou `"127.0.0.1:4433"`).
     pub listen: SocketAddr,
+    /// Adresse IP à bloquer (les connexions provenant de cette adresse sont refusées).
     pub block: Option<SocketAddr>,
+    /// Nombre maximal de connexions simultanées autorisées (`None` = illimité).
     pub connection_limit: Option<usize>,
 }
 
-type Topics = Arc<tokio::sync::Mutex<HashMap<String, Topic>>>;
+type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 
 /// Serveur pub/sub QUIC gérant les connexions clients, les topics et la diffusion des messages.
+///
+/// # Méthodes principales
+///
+/// - [`PSServer::create_certificate`] : génère une paire certificat/clé auto-signée (dev)
+/// - [`PSServer::new`] : crée une instance de serveur
+/// - [`PSServer::start`] : démarre l'écoute QUIC avec les options [`ServOpt`]
 ///
 /// # Logs
 ///
@@ -244,7 +255,7 @@ impl PSServer {
         let client = Arc::new(Client::new(connection.clone(), send));
         self.clients.lock().await.insert(id, Arc::clone(&client));
 
-        let dgram_handler = ServerMessageHandler {
+        let dgram_handler = ClientMessageHandlerImpl {
             server: self.clone(),
             client: Arc::clone(&client)
         };
@@ -254,7 +265,7 @@ impl PSServer {
             let _ = Self::read_loop_dgram(dgram_conn, &dgram_handler).await;
         });//TODO: voir si faire handle custom
 
-        let handler = ServerMessageHandler {
+        let handler = ClientMessageHandlerImpl {
             server: self.clone(),
             client: Arc::clone(&client),
         };
@@ -271,6 +282,8 @@ impl PSServer {
                 t.subscribers.retain(|c| c.connection.stable_id() != id);
                 let was_subscribed = t.subscribers.len() != before;
                 let remove = was_subscribed && t.subscribers.is_empty();
+                
+                let name = name.as_str();
                 if remove { info!("Topic {name} supprimé : plus d'abonnés"); }
                 !remove
             });
@@ -280,7 +293,7 @@ impl PSServer {
 
         result
     }
-    async fn read_loop(handler: &ServerMessageHandler, recv: &mut RecvStream) -> Result<()> {
+    async fn read_loop(handler: &ClientMessageHandlerImpl, recv: &mut RecvStream) -> Result<()> {
         let id = handler.client.connection.stable_id();
         loop {
             let Some(data) = common::read_message(recv).await? else {
@@ -289,23 +302,35 @@ impl PSServer {
             };
 
             // malformé : on coupe la connexion (le ? remonte l'erreur)
-            let msg = common::PubSubMessage::deserialize(&data).map_err(|e| anyhow!(e))?;
+            let msg = common::ClientMessage::deserialize(&data).map_err(|e| anyhow!(e))?;
 
-            // erreur métier : on journalise et on continue
-            if let Err(e) = msg.handle_message(handler).await {
-                error!("client {id} : {e}");
-                // plus tard : renvoyer un message Error au client
+            let req_id = msg.request_id();
+            match msg.handle_message(handler).await {
+                Ok(()) => {
+                    if !msg.wants_ack() { continue; }
+
+                    if let Err(e) = handler.server.send_ack(&handler.client, req_id).await {
+                        error!("client {id} : échec de l'envoi de l'Ack : {e}");
+                    }
+                }
+                Err(e) => {
+                    error!("client {id} : {e}");
+                    // on envoie un message d'erreur au client, mais on ne ferme pas la connexion
+                    if let Err(e) = handler.server.send_error(&handler.client, req_id, e).await {
+                        error!("client {id} : échec de l'envoi du message d'erreur : {e}");
+                    }
+                }
             }
         }
     }
 
-    async fn read_loop_dgram(conn: Connection, handler: &ServerMessageHandler) -> Result<()> {
+    async fn read_loop_dgram(conn: Connection, handler: &ClientMessageHandlerImpl) -> Result<()> {
         loop {
             match conn.read_datagram().await {
                 Ok(bytes) => {
-                    match common::PubSubMessage::deserialize(&bytes) {
+                    match common::ClientMessage::deserialize(&bytes) {
                         // seul Publish a du sens en datagramme
-                        Ok(msg @ common::PubSubMessage::Publish(..)) => {
+                        Ok(msg @ common::ClientMessage::Publish(..)) => {
                             if let Err(e) = msg.handle_message(handler).await {
                                 error!("datagramme refusé : {e}");
                             }
@@ -330,7 +355,7 @@ impl PSServer {
         // rx fermé (plus de Sender) : on sort, ce qui ferme tx_out et arrête l'étage suivant
     }
 
-    async fn outbox_worker(server: PSServer, name: String, mut rx: mpsc::Receiver<Vec<u8>>) {
+    async fn outbox_worker(server: PSServer, name: TopicName, mut rx: mpsc::Receiver<Vec<u8>>) {
         while let Some(msg) = rx.recv().await {
             let (subs, reliable) = {
                 let topics = server.topics.lock().await;
@@ -339,7 +364,8 @@ impl PSServer {
                     None => return,
                 }
             };
-            let data = common::PubSubMessage::Publish(name.clone(), msg).serialize();
+            let msg = common::PublishPayload { topic: name.clone(), data: msg };
+            let data = common::ServerMessage::Publish(msg).serialize();
 
             for sub in &subs {
                 if reliable {
@@ -360,38 +386,50 @@ impl PSServer {
     }
 
     ///check if the topic has any subscribers, if yes do nothing, if no, delete the topic, if the topic does not exist, return an error
-    async fn delete_topic(&self, topic: String) -> std::result::Result<(), String> {
+    async fn delete_topic(&self, topic: TopicName) -> std::result::Result<(), String> {
         let mut topics = self.topics.lock().await;
         if let Some(t) = topics.get(&topic) {
             if t.subscribers.is_empty() {
                 topics.remove(&topic);
-                info!("Topic {} deleted because it has no subscribers", topic);
+                info!("Topic {} deleted because it has no subscribers", topic.as_str());
                 Ok(())
             } else {
-                info!("Topic {} not deleted because it has subscribers", topic);
+                info!("Topic {} not deleted because it has subscribers", topic.as_str());
                 Ok(())
             }
         } else {
-            Err(format!("Topic {} does not exist", topic))
+            Err(format!("Topic {} does not exist", topic.as_str()))
         }
+    }
+
+    async fn send_error(&self, client: &Client, request_id: u32, error: String) -> Result<()> {
+        let msg = common::ServerMessage::Error(request_id, error);
+        let data = msg.serialize();
+        client.tx.send(data).await.map_err(|e| anyhow!("failed to send error message: {e}"))
+    }
+
+    async fn send_ack(&self, client: &Client, request_id: u32) -> Result<()> {
+        let msg = common::ServerMessage::Ack(request_id);
+        let data = msg.serialize();
+        client.tx.send(data).await.map_err(|e| anyhow!("failed to send ack message: {e}"))
     }
 }
 
 #[derive(Clone)]
-struct ServerMessageHandler{
+struct ClientMessageHandlerImpl {
     server: PSServer,
     client: Arc<Client>
 }
 
-impl MessageHandler for ServerMessageHandler {
-    async fn on_create_topic(&self, topic: String, reliable: bool) -> Result<(), String> {
+impl ClientMessageHandler for ClientMessageHandlerImpl {
+    async fn on_create_topic(&self, request_id: u32, topic: TopicName, reliable: bool) -> Result<(), String> {
         let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(1024);
         let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(1024);
 
         {
             let mut topics = self.server.topics.lock().await;
             if topics.contains_key(&topic) {
-                return Err(format!("Topic {topic} already exists"));
+                return Err(format!("Topic {} already exists", topic.as_str()));
             }
             topics.insert(topic.clone(), Topic {
                 name: topic.clone(),
@@ -404,43 +442,43 @@ impl MessageHandler for ServerMessageHandler {
         tokio::spawn(PSServer::inbox_worker(rx_in, tx_out));
         tokio::spawn(PSServer::outbox_worker(self.server.clone(), topic.clone(), rx_out));
 
-        info!("Topic {} created (reliable: {})", topic, reliable);
+        info!("Topic {} created (reliable: {})", topic.as_str(), reliable);
         Ok(())
     }
 
-    async fn on_subscribe(&self, topic: String) -> std::result::Result<(), String> {
+    async fn on_subscribe(&self, request_id: u32, topic: TopicName) -> std::result::Result<(), String> {
         let mut topics = self.server.topics.lock().await;
         if let Some(t) = topics.get_mut(&topic) {
             let id = self.client.connection.stable_id();
-            if !t.subscribers.iter().any(|c| c.connection.stable_id() == id) {t.subscribers.push(Arc::clone(&self.client))};
+            if !t.subscribers.iter().any(|c| c.connection.stable_id() == id) { t.subscribers.push(Arc::clone(&self.client)) };
 
-            info!("Client {} subscribed to topic {}", id, topic);
+            info!("Client {} subscribed to topic {}", id, topic.as_str());
             Ok(())
         } else {
-            Err(format!("Topic {} does not exist", topic))
+            Err(format!("Topic {} does not exist", topic.as_str()))
         }
-    }//TODO: send message to cli to inform if all ok or if error, to be able to display it in the cli, and not only in the server log
+    }
 
-    async fn on_unsubscribe(&self, topic: String) -> std::result::Result<(), String> {
+    async fn on_unsubscribe(&self, request_id: u32, topic: TopicName) -> std::result::Result<(), String> {
         let mut topics = self.server.topics.lock().await;
         if let Some(t) = topics.get_mut(&topic) && t.subscribers.iter().any(|c| c.connection.stable_id() == self.client.connection.stable_id()) {
             t.subscribers.retain(|c| c.connection.stable_id() != self.client.connection.stable_id());
-            info!("Client {} unsubscribed from topic {}", self.client.connection.stable_id(), topic);
+            info!("Client {} unsubscribed from topic {}", self.client.connection.stable_id(), topic.as_str());
 
             drop(topics);
             self.server.delete_topic(topic).await?;
             Ok(())
         } else {
-            Err(format!("Topic {} does not exist", topic))
+            Err(format!("Topic {} does not exist", topic.as_str()))
         }
-    }//TODO: send message to cli to inform if all ok or if error, to be able to display it in the cli, and not only in the server log
+    }
 
     ///put the message in the inbox of the topic, if the topic exists, otherwise return an error
-    async fn on_publish(&self, topic: String, message: Vec<u8>) -> Result<(), String> {
+    async fn on_publish(&self, request_id: u32, topic: TopicName, message: Vec<u8>) -> Result<(), String> {
         // on clone le Sender sous verrou court, puis on envoie HORS verrou
         let tx = {
             let topics = self.server.topics.lock().await;
-            topics.get(&topic).ok_or(format!("Topic {topic} does not exist"))?.tx_in.clone()
+            topics.get(&topic).ok_or(format!("Topic {} does not exist", topic.as_str()))?.tx_in.clone()
         };
         tx.try_send(message).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => "topic saturé".to_string(),

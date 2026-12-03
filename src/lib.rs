@@ -8,9 +8,14 @@
 //!
 //! ```no_run
 //! tracing_subscriber::fmt()
-//!     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-//!     .init();
+//!        .with_env_filter(
+//!            tracing_subscriber::EnvFilter::try_from_default_env()
+//!                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+//!        )
+//!        .init();
 //! ```
+
+pub use common::TopicName;
 
 pub mod common;           // privé : interne à la lib
 pub mod client;       // public : utilisable de l'extérieur
