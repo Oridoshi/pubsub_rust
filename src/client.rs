@@ -13,6 +13,7 @@ use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{Connection, Endpoint, Incoming, RecvStream};
 use tracing::{error, info, info_span, Instrument};
 use url::Url;
+use uuid::Uuid;
 use crate::common;
 use crate::common::{ServerMessageHandler, TopicName};
 
@@ -62,6 +63,8 @@ type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 /// Les logs sont émis via [`tracing`] (voir la documentation de la crate [`crate`] pour les activer).
 #[derive(Clone)]
 pub struct PSClient {
+    pub id: Option<Uuid>,
+
     server: Option<Arc<Server>>,
     /// Boîtes de réception locales indexées par nom de topic.
     pub topics: Topics,
@@ -74,6 +77,7 @@ pub struct PSClient {
 impl PSClient {
     pub fn new() -> Self {
         PSClient {
+            id: None,
             server: None,
             topics: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -118,7 +122,7 @@ impl PSClient {
         let mut client_crypto = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        client_crypto.alpn_protocols = common::ALPN_PUBSUB.iter().map(|&x| x.into()).collect();
+        client_crypto.alpn_protocols = common::ALPN_PUBSUB_CLIENT.iter().map(|&x| x.into()).collect();
 
         let client_config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
         let mut endpoint = quinn::Endpoint::client(options.bind)?;
@@ -133,11 +137,21 @@ impl PSClient {
         info!("Connected to {} at {}", cert_name, remote);
 
         let (mut send, mut recv) = conn
-            .open_bi()
+            .accept_bi()
             .await
-            .map_err(|e| anyhow!("Failed to open stream: {}", e))?;
+            .map_err(|e| anyhow!("Failed to accept stream: {}", e))?;
 
-        //SI BESOIN INFO AU CLIENT SUR LE SERVEUR, ON PEUT LUI ENVOYER ICI, AVANT DE LANCER LA READ_LOOP
+        //receive the welcome message from the server
+        let Some(data) = common::read_message(&mut recv).await? else {
+            bail!("Connexion fermée avant réception du Welcome");
+        };
+        let common::ServerMessage::Welcome(id) =
+            common::ServerMessage::deserialize(&data).map_err(|e| anyhow!(e))?
+        else {
+            bail!("Premier message attendu : Welcome");
+        };
+        self.id = Some(id);
+        info!("Welcome reçu, client_id = {id}");
 
         //store the server connection and endpoint in the PSClient struct
         let server = Arc::new(Server {
@@ -312,12 +326,6 @@ struct ServerMessageHandlerImpl {
 }
 
 impl ServerMessageHandler for ServerMessageHandlerImpl {
-    async fn on_welcome(&self, client_id: u64) -> std::result::Result<(), String> {
-        info!("Received welcome message with client ID: {}", client_id);
-        //TODO: handle the welcome message, e.g., store the client ID or perform any necessary initialization
-        Ok(())
-    }
-
     async fn on_ack(&self, request_id: u32) -> std::result::Result<(), String> {
         info!("Received ACK for request ID: {}", request_id);
         Ok(())

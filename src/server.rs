@@ -15,19 +15,21 @@ use tracing::{error, info};
 use crate::common;
 use crate::common::{ClientMessageHandler, TopicName};
 use tokio::sync::{mpsc};
+use uuid::Uuid;
 
-type Clients = Arc<tokio::sync::Mutex<HashMap<usize, Arc<Client>>>>;
+type Clients = Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<Client>>>>;
 
 struct Client {
+    id: Uuid,
     connection: Connection,
     tx: mpsc::Sender<Vec<u8>>,   // file d'envoi (messages déjà sérialisés)
 }
 
 impl Client {
-    fn new(connection: Connection, send: quinn::SendStream) -> Self {
+    fn new(id: Uuid, connection: Connection, send: quinn::SendStream) -> Self {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         tokio::spawn(Self::writer_task(send, rx));
-        Client { connection, tx }
+        Client { id, connection, tx }
     }
 
     async fn writer_task(mut send: quinn::SendStream, mut rx: mpsc::Receiver<Vec<u8>>) {
@@ -103,7 +105,7 @@ impl PSServer {
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .context("failed to create server config")?;
-        server_crypto.alpn_protocols = common::ALPN_PUBSUB.iter().map(|&x| x.into()).collect();
+        server_crypto.alpn_protocols = common::ALPN_PUBSUB_CLIENT.iter().map(|&x| x.into()).collect();
 
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server_crypto).context("invalid QUIC crypto config")?,
@@ -240,29 +242,25 @@ impl PSServer {
     }
     async fn handle_connection(&self, incoming: Incoming) -> Result<()> {
         let connection = incoming.await?;
-        let id = connection.stable_id();
+        let id = Uuid::new_v4();
         info!("accepted connection from {} with id {}", connection.remote_address(), id);
 
-        let (send, mut recv) = match connection.accept_bi().await {
-            Ok(s) => s,
-            Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
-                info!("connection closed by peer");
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let (mut send, mut recv) = connection.open_bi().await?;
 
-        let client = Arc::new(Client::new(connection.clone(), send));
+        // on envoie un message de bienvenue au client avec son ID
+        let welcome = common::ServerMessage::Welcome(id).serialize();
+        common::send_message(&mut send, &welcome).await?;
+
+        let client = Arc::new(Client::new(id, connection.clone(), send));
         self.clients.lock().await.insert(id, Arc::clone(&client));
 
         let dgram_handler = ClientMessageHandlerImpl {
             server: self.clone(),
             client: Arc::clone(&client)
         };
-        let dgram_conn = connection.clone();
 
         let dgram_task = tokio::spawn(async move {
-            let _ = Self::read_loop_dgram(dgram_conn, &dgram_handler).await;
+            let _ = Self::read_loop_dgram(&dgram_handler).await;
         });//TODO: voir si faire handle custom
 
         let handler = ClientMessageHandlerImpl {
@@ -279,7 +277,7 @@ impl PSServer {
             let mut topics = self.topics.lock().await;
             topics.retain(|name, t| {
                 let before = t.subscribers.len();
-                t.subscribers.retain(|c| c.connection.stable_id() != id);
+                t.subscribers.retain(|c| c.id != id);
                 let was_subscribed = t.subscribers.len() != before;
                 let remove = was_subscribed && t.subscribers.is_empty();
                 
@@ -294,7 +292,7 @@ impl PSServer {
         result
     }
     async fn read_loop(handler: &ClientMessageHandlerImpl, recv: &mut RecvStream) -> Result<()> {
-        let id = handler.client.connection.stable_id();
+        let id = handler.client.id;
         loop {
             let Some(data) = common::read_message(recv).await? else {
                 info!("client {id} closed its stream");
@@ -324,9 +322,9 @@ impl PSServer {
         }
     }
 
-    async fn read_loop_dgram(conn: Connection, handler: &ClientMessageHandlerImpl) -> Result<()> {
+    async fn read_loop_dgram(handler: &ClientMessageHandlerImpl) -> Result<()> {
         loop {
-            match conn.read_datagram().await {
+            match handler.client.connection.read_datagram().await {
                 Ok(bytes) => {
                     match common::ClientMessage::deserialize(&bytes) {
                         // seul Publish a du sens en datagramme
@@ -340,7 +338,7 @@ impl PSServer {
                     }
                 }
                 Err(_) => {
-                    info!("client {} closed its datagram stream", conn.stable_id());
+                    info!("client {} closed its datagram stream", handler.client.id);
                     return Ok(());
                 }
             }
@@ -372,7 +370,7 @@ impl PSServer {
                     match sub.tx.try_send(data.clone()) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            error!("client {} trop lent, message jeté", sub.connection.stable_id());
+                            error!("client {} trop lent, message jeté", sub.id);
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             // tâche d'écriture morte : le client sera nettoyé par handle_connection
@@ -449,8 +447,8 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
     async fn on_subscribe(&self, request_id: u32, topic: TopicName) -> std::result::Result<(), String> {
         let mut topics = self.server.topics.lock().await;
         if let Some(t) = topics.get_mut(&topic) {
-            let id = self.client.connection.stable_id();
-            if !t.subscribers.iter().any(|c| c.connection.stable_id() == id) { t.subscribers.push(Arc::clone(&self.client)) };
+            let id = self.client.id;
+            if !t.subscribers.iter().any(|c| c.id == id) { t.subscribers.push(Arc::clone(&self.client)) };
 
             info!("Client {} subscribed to topic {}", id, topic.as_str());
             Ok(())
@@ -461,9 +459,9 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
 
     async fn on_unsubscribe(&self, request_id: u32, topic: TopicName) -> std::result::Result<(), String> {
         let mut topics = self.server.topics.lock().await;
-        if let Some(t) = topics.get_mut(&topic) && t.subscribers.iter().any(|c| c.connection.stable_id() == self.client.connection.stable_id()) {
-            t.subscribers.retain(|c| c.connection.stable_id() != self.client.connection.stable_id());
-            info!("Client {} unsubscribed from topic {}", self.client.connection.stable_id(), topic.as_str());
+        if let Some(t) = topics.get_mut(&topic) && t.subscribers.iter().any(|c| c.id == self.client.id) {
+            t.subscribers.retain(|c| c.id != self.client.id);
+            info!("Client {} unsubscribed from topic {}", self.client.id, topic.as_str());
 
             drop(topics);
             self.server.delete_topic(topic).await?;

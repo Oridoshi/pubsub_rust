@@ -1,10 +1,8 @@
 use anyhow::bail;
 use quinn::{Connection, RecvStream};
 use bytes::Bytes;
-
-#[allow(unused)]
-pub(crate) const ALPN_PUBSUB: &[&[u8]] = &[b"pubsub/1"];
-
+use tracing::error;
+use uuid::Uuid;
 //------------------------//
 // COMMON STRUCTURES
 //------------------------//
@@ -48,6 +46,9 @@ impl PublishPayload {
 // CLIENT MESSAGES
 //------------------------//
 
+// version du protocole pub/sub, utilisée dans l'ALPN, utiliser seulement de chiffres entiers pas de 1.X.X
+pub(crate) const ALPN_PUBSUB_CLIENT: &[&[u8]] = &[b"pubsub-client/1"];
+
 pub(crate) enum ClientMessage {
     CreateTopic(u32, TopicName, bool),
     Subscribe(u32, TopicName),
@@ -65,30 +66,35 @@ pub(crate) trait ClientMessageHandler {
     }
 }
 
+const CLIENT_CREATE_TOPIC: u8 = 0;
+const CLIENT_SUBSCRIBE: u8 = 1;
+const CLIENT_UNSUBSCRIBE: u8 = 2;
+const CLIENT_PUBLISH: u8 = 3;
+
 impl ClientMessage {
     pub fn serialize(&self) -> Vec<u8> {
         match self {
             ClientMessage::CreateTopic(request_id, topic, reliable) => {
-                let mut data = vec![0u8]; // 0 for CreateTopic
+                let mut data = vec![CLIENT_CREATE_TOPIC];
                 data.extend_from_slice(&request_id.to_be_bytes());
                 data.extend_from_slice(topic.as_str().as_bytes());
                 data.push(if *reliable { 1 } else { 0 }); // 1 for reliable, 0 for unreliable
                 data
             }
             ClientMessage::Subscribe(request_id, topic) => {
-                let mut data = vec![1u8]; // 1 for Subscribe
+                let mut data = vec![CLIENT_SUBSCRIBE];
                 data.extend_from_slice(&request_id.to_be_bytes());
                 data.extend_from_slice(topic.as_str().as_bytes());
                 data
             }
             ClientMessage::Unsubscribe(request_id, topic) => {
-                let mut data = vec![2u8]; // 2 for Unsubscribe
+                let mut data = vec![CLIENT_UNSUBSCRIBE];
                 data.extend_from_slice(&request_id.to_be_bytes());
                 data.extend_from_slice(topic.as_str().as_bytes());
                 data
             }
             ClientMessage::Publish(request_id, ack, payload) => {
-                let mut data = vec![3u8]; // 3 for Publish
+                let mut data = vec![CLIENT_PUBLISH];
                 data.extend_from_slice(&request_id.to_be_bytes());
                 data.push(if *ack { 1 } else { 0 }); // 1 = ack demandé, 0 = pas d'ack
                 payload.serialize_into(&mut data);
@@ -102,7 +108,7 @@ impl ClientMessage {
             return Err("Empty data".to_string());
         }
         match data[0] {
-            0 => {
+            CLIENT_CREATE_TOPIC => {
                 if data.len() < 6 {
                     return Err("Invalid CreateTopic message".to_string());
                 }
@@ -115,7 +121,7 @@ impl ClientMessage {
                 };
                 Ok(ClientMessage::CreateTopic(request_id, TopicName::new(topic)?, reliable))
             }
-            1 => {
+            CLIENT_SUBSCRIBE => {
                 if data.len() < 5 {
                     return Err("Invalid Subscribe message".to_string());
                 }
@@ -123,7 +129,7 @@ impl ClientMessage {
                 let topic = String::from_utf8(data[5..].to_vec()).map_err(|e| e.to_string())?;
                 Ok(ClientMessage::Subscribe(request_id, TopicName::new(topic)?))
             }
-            2 => {
+            CLIENT_UNSUBSCRIBE => {
                 if data.len() < 5 {
                     return Err("Invalid Unsubscribe message".to_string());
                 }
@@ -131,7 +137,7 @@ impl ClientMessage {
                 let topic = String::from_utf8(data[5..].to_vec()).map_err(|e| e.to_string())?;
                 Ok(ClientMessage::Unsubscribe(request_id, TopicName::new(topic)?))
             }
-            3 => {
+            CLIENT_PUBLISH => {
                 // [0]: tag, [1..5]: request_id, [5]: ack (0/1), [6..]: topic + \0 + data
                 if data.len() < 7 {
                     return Err("Invalid Publish message".to_string());
@@ -181,40 +187,44 @@ impl ClientMessage {
 //------------------------//
 
 pub(crate) enum ServerMessage {
-    Welcome(u64),
+    Welcome(Uuid),
     Ack(u32),
     Error(u32, String),
     Publish(PublishPayload),
 }
 
 pub(crate) trait ServerMessageHandler {
-    async fn on_welcome(&self, client_id: u64) -> Result<(), String>;
     async fn on_ack(&self, request_id: u32) -> Result<(), String>;
     async fn on_error(&self, request_id: u32, topic: String) -> Result<(), String>;
     async fn on_publish(&self, topic: TopicName, message: Vec<u8>) -> Result<(), String>;
 }
 
+const SERVER_WELCOME: u8 = 0;
+const SERVER_ACK: u8 = 1;
+const SERVER_ERROR: u8 = 2;
+const SERVER_PUBLISH: u8 = 3;
+
 impl ServerMessage {
     pub fn serialize(&self) -> Vec<u8> {
         match self {
             ServerMessage::Welcome(id) => {
-                let mut data = vec![0u8]; // 0 for CreateTopic
-                data.extend_from_slice(id.to_be_bytes().as_ref());
+                let mut data = vec![SERVER_WELCOME];
+                data.extend_from_slice(id.as_bytes());
                 data
             }
             ServerMessage::Ack(request_id) => {
-                let mut data = vec![1u8]; // 1 for Subscribe
+                let mut data = vec![SERVER_ACK];
                 data.extend_from_slice(request_id.to_be_bytes().as_ref());
                 data
             }
             ServerMessage::Error(request_id, topic) => {
-                let mut data = vec![2u8]; // 2 for Unsubscribe
+                let mut data = vec![SERVER_ERROR];
                 data.extend_from_slice(request_id.to_be_bytes().as_ref());
                 data.extend_from_slice(topic.as_bytes());
                 data
             }
             ServerMessage::Publish(payload) => {
-                let mut data = vec![3u8]; // 3 for Publish
+                let mut data = vec![SERVER_PUBLISH];
                 data.extend_from_slice(payload.topic.as_str().as_bytes());
                 data.push(0); // separator between topic and message
                 data.extend_from_slice(payload.data.as_slice());
@@ -228,21 +238,21 @@ impl ServerMessage {
             return Err("Empty data".to_string());
         }
         match data[0] {
-            0 => {
-                if data.len() < 9 {
+            SERVER_WELCOME => {
+                if data.len() < 17 {
                     return Err("Invalid Welcome message".to_string());
                 }
-                let id = u64::from_be_bytes(data[1..9].try_into().map_err(|_| "Invalid id in Welcome message".to_string())?);
+                let id = Uuid::from_slice(&data[1..17]).map_err(|e| e.to_string())?;
                 Ok(ServerMessage::Welcome(id))
             }
-            1 => {
+            SERVER_ACK => {
                 if data.len() < 5 {
                     return Err("Invalid Ack message".to_string());
                 }
                 let request_id = u32::from_be_bytes(data[1..5].try_into().map_err(|_| "Invalid request_id in Ack message".to_string())?);
                 Ok(ServerMessage::Ack(request_id))
             }
-            2 => {
+            SERVER_ERROR => {
                 if data.len() < 5 {
                     return Err("Invalid Error message".to_string());
                 }
@@ -250,14 +260,17 @@ impl ServerMessage {
                 let topic = String::from_utf8(data[5..].to_vec()).map_err(|e| e.to_string())?;
                 Ok(ServerMessage::Error(request_id, topic))
             }
-            3 => Ok(ServerMessage::Publish(PublishPayload::deserialize(&data[1..])?)),
+            SERVER_PUBLISH => Ok(ServerMessage::Publish(PublishPayload::deserialize(&data[1..])?)),
             _ => Err("Unknown message type".to_string()),
         }
     }
 
     pub async fn handle_message<H: ServerMessageHandler>(&self, handler: &H)-> Result<(), String> {
         match self {
-            ServerMessage::Welcome(id) => handler.on_welcome(*id).await,
+            ServerMessage::Welcome(id) => {
+                error!("Received unexpected Welcome message with id {}", id);
+                Err("Unexpected Welcome message".to_string())
+            },
             ServerMessage::Ack(request_id) => handler.on_ack(*request_id).await,
             ServerMessage::Error(request_id, topic) => handler.on_error(*request_id, topic.clone()).await,
             ServerMessage::Publish(payload) => handler.on_publish(payload.topic.clone(), payload.data.clone()).await,
@@ -299,4 +312,194 @@ pub(crate) fn send_unreliable_message(connection: &Connection, data: Vec<u8>) ->
     }
     connection.send_datagram(Bytes::from(data))?;
     Ok(())
+}
+
+
+//------------------------//
+// TESTS (PAR IA)
+//------------------------//
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn topic(name: &str) -> TopicName {
+        TopicName::new(name).expect("nom de topic valide")
+    }
+
+    // --- TopicName ---
+
+    #[test]
+    fn topic_name_validation() {
+        assert_eq!(TopicName::new("chat").unwrap().as_str(), "chat");
+        assert!(TopicName::new("").is_err());
+        assert!(TopicName::new("bad\0topic").is_err());
+    }
+
+    // --- ClientMessage round-trips ---
+
+    #[test]
+    fn client_create_topic_roundtrip() {
+        for reliable in [false, true] {
+            let msg = ClientMessage::CreateTopic(42, topic("chat"), reliable);
+            assert_eq!(msg.request_id(), 42);
+            assert!(msg.wants_ack());
+
+            let decoded = ClientMessage::deserialize(&msg.serialize()).unwrap();
+            match decoded {
+                ClientMessage::CreateTopic(id, t, rel) => {
+                    assert_eq!(id, 42);
+                    assert_eq!(t, topic("chat"));
+                    assert_eq!(rel, reliable);
+                }
+                _ => panic!("variante inattendue"),
+            }
+        }
+    }
+
+    #[test]
+    fn client_subscribe_and_unsubscribe_roundtrip() {
+        let sub = ClientMessage::Subscribe(7, topic("positions"));
+        assert_eq!(sub.request_id(), 7);
+        assert!(sub.wants_ack());
+        match ClientMessage::deserialize(&sub.serialize()).unwrap() {
+            ClientMessage::Subscribe(id, t) => {
+                assert_eq!(id, 7);
+                assert_eq!(t, topic("positions"));
+            }
+            _ => panic!("variante inattendue"),
+        }
+
+        let unsub = ClientMessage::Unsubscribe(8, topic("positions"));
+        assert_eq!(unsub.request_id(), 8);
+        assert!(unsub.wants_ack());
+        match ClientMessage::deserialize(&unsub.serialize()).unwrap() {
+            ClientMessage::Unsubscribe(id, t) => {
+                assert_eq!(id, 8);
+                assert_eq!(t, topic("positions"));
+            }
+            _ => panic!("variante inattendue"),
+        }
+    }
+
+    #[test]
+    fn client_publish_roundtrip_binary_and_ack_flags() {
+        // Charge binaire non-UTF-8 + charge vide, avec ack = true et false
+        for (ack, payload_bytes) in [
+            (false, vec![0xFF, 0x00, 0xFE, 0x01]),
+            (true, vec![]),
+        ] {
+            let msg = ClientMessage::Publish(
+                99,
+                ack,
+                PublishPayload {
+                    topic: topic("bin"),
+                    data: payload_bytes.clone(),
+                },
+            );
+            assert_eq!(msg.request_id(), 99);
+            assert_eq!(msg.wants_ack(), ack);
+
+            match ClientMessage::deserialize(&msg.serialize()).unwrap() {
+                ClientMessage::Publish(id, decoded_ack, payload) => {
+                    assert_eq!(id, 99);
+                    assert_eq!(decoded_ack, ack);
+                    assert_eq!(payload.topic, topic("bin"));
+                    assert_eq!(payload.data, payload_bytes);
+                }
+                _ => panic!("variante inattendue"),
+            }
+        }
+    }
+
+    // --- ClientMessage cas d'erreurs ---
+
+    #[test]
+    fn client_deserialize_errors() {
+        // Vide ou tag inconnu
+        assert!(ClientMessage::deserialize(&[]).is_err());
+        assert!(ClientMessage::deserialize(&[255, 0, 0, 0, 1]).is_err());
+
+        // CreateTopic : tronqué, topic vide, flag reliable invalide
+        assert!(ClientMessage::deserialize(&[CLIENT_CREATE_TOPIC, 0, 0, 0]).is_err());
+        assert!(ClientMessage::deserialize(&[CLIENT_CREATE_TOPIC, 0, 0, 0, 1, 1]).is_err());
+        assert!(ClientMessage::deserialize(&[CLIENT_CREATE_TOPIC, 0, 0, 0, 1, b'a', 2]).is_err());
+
+        // Subscribe / Unsubscribe : tronqué ou topic vide
+        assert!(ClientMessage::deserialize(&[CLIENT_SUBSCRIBE, 0, 0, 0]).is_err());
+        assert!(ClientMessage::deserialize(&[CLIENT_SUBSCRIBE, 0, 0, 0, 1]).is_err());
+        assert!(ClientMessage::deserialize(&[CLIENT_UNSUBSCRIBE, 0, 0, 0]).is_err());
+        assert!(ClientMessage::deserialize(&[CLIENT_UNSUBSCRIBE, 0, 0, 0, 1]).is_err());
+
+        // Publish : tronqué, flag ack invalide, séparateur manquant
+        assert!(ClientMessage::deserialize(&[CLIENT_PUBLISH, 0, 0, 0, 1, 0]).is_err());
+        assert!(ClientMessage::deserialize(&[CLIENT_PUBLISH, 0, 0, 0, 1, 2, b'a', 0]).is_err());
+        assert!(ClientMessage::deserialize(&[CLIENT_PUBLISH, 0, 0, 0, 1, 0, b'a', b'b']).is_err());
+    }
+
+    // --- ServerMessage round-trips ---
+
+    #[test]
+    fn server_welcome_roundtrip() {
+        let id = Uuid::new_v4();
+        let msg = ServerMessage::Welcome(id);
+        match ServerMessage::deserialize(&msg.serialize()).unwrap() {
+            ServerMessage::Welcome(decoded) => assert_eq!(decoded, id),
+            _ => panic!("variante inattendue"),
+        }
+    }
+
+    #[test]
+    fn server_ack_and_error_roundtrip() {
+        let ack = ServerMessage::Ack(123);
+        match ServerMessage::deserialize(&ack.serialize()).unwrap() {
+            ServerMessage::Ack(id) => assert_eq!(id, 123),
+            _ => panic!("variante inattendue"),
+        }
+
+        let err = ServerMessage::Error(456, "topic inexistant".into());
+        match ServerMessage::deserialize(&err.serialize()).unwrap() {
+            ServerMessage::Error(id, text) => {
+                assert_eq!(id, 456);
+                assert_eq!(text, "topic inexistant");
+            }
+            _ => panic!("variante inattendue"),
+        }
+    }
+
+    #[test]
+    fn server_publish_roundtrip_binary() {
+        let bytes = vec![0x00, 0xFF, 0x42, 0x10];
+        let msg = ServerMessage::Publish(PublishPayload {
+            topic: topic("state"),
+            data: bytes.clone(),
+        });
+        match ServerMessage::deserialize(&msg.serialize()).unwrap() {
+            ServerMessage::Publish(payload) => {
+                assert_eq!(payload.topic, topic("state"));
+                assert_eq!(payload.data, bytes);
+            }
+            _ => panic!("variante inattendue"),
+        }
+    }
+
+    // --- ServerMessage cas d'erreurs ---
+
+    #[test]
+    fn server_deserialize_errors() {
+        assert!(ServerMessage::deserialize(&[]).is_err());
+        assert!(ServerMessage::deserialize(&[255, 0, 0, 0, 1]).is_err());
+
+        // Welcome tronqué (16 octets au lieu de 17)
+        let mut short_welcome = vec![SERVER_WELCOME];
+        short_welcome.extend_from_slice(&[0u8; 15]);
+        assert!(ServerMessage::deserialize(&short_welcome).is_err());
+
+        // Ack / Error tronqués
+        assert!(ServerMessage::deserialize(&[SERVER_ACK, 0, 0, 0]).is_err());
+        assert!(ServerMessage::deserialize(&[SERVER_ERROR, 0, 0, 0]).is_err());
+
+        // Publish sans séparateur ou topic vide
+        assert!(ServerMessage::deserialize(&[SERVER_PUBLISH, b'a', b'b']).is_err());
+        assert!(ServerMessage::deserialize(&[SERVER_PUBLISH, 0, b'x']).is_err());
+    }
 }
