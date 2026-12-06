@@ -7,16 +7,56 @@ use uuid::Uuid;
 // COMMON STRUCTURES
 //------------------------//
 
-/// Assure que le nom de topic est valide (non vide, pas de caractère nul)
+/// Assure que le nom de topic est valide selon les règles suivantes :
+/// - longueur totale <= 256
+/// - profondeur <= 16
+/// - chaque segment (entre les '/') <= 64
+/// - pas de segment vide, ni "." ni ".."
+/// - pas de caractères interdits : '\0', '+', '#'
+/// 
+/// Exemples de noms valides : "chat", "chat/general", "chat/general/annonces"
+/// Exemples de noms invalides : "", "chat//general", "chat/../general", "chat/general#", "chat/general/annonces/extra/segment"
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TopicName(String);
 impl TopicName {
+    const MAX_TOPIC_LEN: usize = 256;
+    const MAX_SEGMENT_LEN: usize = 64;
+    const MAX_DEPTH: usize = 16;
+
     pub fn new(s: impl Into<String>) -> Result<Self, String> {
         let s = s.into();
-        if s.is_empty() || s.contains('\0') {
-            return Err("nom de topic invalide".into());
+        if s.is_empty() || s.len() > Self::MAX_TOPIC_LEN {
+            return Err("longueur de topic invalide".into());
         }
+        if s.contains(['\0', '+', '#']) {
+            return Err("caractère interdit dans le topic".into());
+        }
+
+        let mut depth = 0;
+        for seg in s.split('/') {
+            depth += 1;
+            if depth > Self::MAX_DEPTH {
+                return Err("profondeur maximale dépassée".into());
+            }
+            if seg.is_empty() || seg.len() > Self::MAX_SEGMENT_LEN || seg == "." || seg == ".." {
+                return Err(format!("segment de topic invalide : '{seg}'"));
+            }
+        }
+
         Ok(Self(s))
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        let mut new_topic = self.0.clone();
+        if !new_topic.ends_with('/') {
+            new_topic.push('/');
+        }
+        new_topic.push_str(other.as_str());
+        TopicName::new(new_topic).expect("topic invalide après concaténation")
+    }
+
+    pub(crate) fn segments(&self) -> impl Iterator<Item = &str> {
+        self.0.split('/')
     }
 
     pub fn as_str(&self) -> &str { &self.0 }
