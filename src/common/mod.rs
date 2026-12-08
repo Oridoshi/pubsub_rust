@@ -387,9 +387,49 @@ mod tests {
 
     #[test]
     fn topic_name_validation() {
+        // Valides
         assert_eq!(TopicName::new("chat").unwrap().as_str(), "chat");
-        assert!(TopicName::new("").is_err());
-        assert!(TopicName::new("bad\0topic").is_err());
+        assert_eq!(TopicName::new("chat/general/annonces").unwrap().as_str(), "chat/general/annonces");
+
+        // Invalides : vide, slash début/fin/double, . et .., caractères interdits
+        for bad in [
+            "",
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "a/./b",
+            "a/../b",
+            "bad\0topic",
+            "meteo/+",
+            "meteo/#",
+        ] {
+            assert!(TopicName::new(bad).is_err(), "devrait être invalide : '{bad}'");
+        }
+
+        // Bornes : segment > 64, total > 256, profondeur > 16
+        let long_seg = "a".repeat(65);
+        assert!(TopicName::new(long_seg).is_err());
+
+        let long_total = format!("{}/{}/{}/{}/{}", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60), "e".repeat(20));
+        assert!(TopicName::new(long_total).is_err());
+
+        let too_deep = (0..17).map(|i| format!("s{i}")).collect::<Vec<_>>().join("/");
+        assert!(TopicName::new(too_deep).is_err());
+
+        let max_depth = (0..16).map(|i| format!("s{i}")).collect::<Vec<_>>().join("/");
+        assert!(TopicName::new(max_depth).is_ok());
+    }
+
+    #[test]
+    fn topic_name_join_and_segments() {
+        let base = topic("client/abc");
+        let rel = topic("info/hp");
+        let joined = base.join(&rel);
+        assert_eq!(joined.as_str(), "client/abc/info/hp");
+        let segs: Vec<&str> = joined.segments().collect();
+        assert_eq!(segs, vec!["client", "abc", "info", "hp"]);
     }
 
     // --- ClientMessage round-trips ---
@@ -498,9 +538,23 @@ mod tests {
     #[test]
     fn server_welcome_roundtrip() {
         let id = Uuid::new_v4();
-        let msg = ServerMessage::Welcome(id);
+        let root = topic(&format!("client/{id}"));
+        let msg = ServerMessage::Welcome(id, root.clone());
         match ServerMessage::deserialize(&msg.serialize()).unwrap() {
-            ServerMessage::Welcome(decoded) => assert_eq!(decoded, id),
+            ServerMessage::Welcome(decoded_id, decoded_topic) => {
+                assert_eq!(decoded_id, id);
+                assert_eq!(decoded_topic, root);
+            }
+            _ => panic!("variante inattendue"),
+        }
+    }
+
+    #[test]
+    fn server_topic_delete_roundtrip() {
+        let t = topic("client/abc/info");
+        let msg = ServerMessage::TopicDelete(t.clone());
+        match ServerMessage::deserialize(&msg.serialize()).unwrap() {
+            ServerMessage::TopicDelete(decoded) => assert_eq!(decoded, t),
             _ => panic!("variante inattendue"),
         }
     }
@@ -546,10 +600,14 @@ mod tests {
         assert!(ServerMessage::deserialize(&[]).is_err());
         assert!(ServerMessage::deserialize(&[255, 0, 0, 0, 1]).is_err());
 
-        // Welcome tronqué (16 octets au lieu de 17)
+        // Welcome tronqué (16 octets) ou sans topic (17 octets)
         let mut short_welcome = vec![SERVER_WELCOME];
         short_welcome.extend_from_slice(&[0u8; 15]);
         assert!(ServerMessage::deserialize(&short_welcome).is_err());
+
+        let mut no_topic_welcome = vec![SERVER_WELCOME];
+        no_topic_welcome.extend_from_slice(&[0u8; 16]);
+        assert!(ServerMessage::deserialize(&no_topic_welcome).is_err());
 
         // Ack / Error tronqués
         assert!(ServerMessage::deserialize(&[SERVER_ACK, 0, 0, 0]).is_err());
@@ -558,5 +616,9 @@ mod tests {
         // Publish sans séparateur ou topic vide
         assert!(ServerMessage::deserialize(&[SERVER_PUBLISH, b'a', b'b']).is_err());
         assert!(ServerMessage::deserialize(&[SERVER_PUBLISH, 0, b'x']).is_err());
+
+        // TopicDelete sans topic ou invalide
+        assert!(ServerMessage::deserialize(&[SERVER_TOPIC_DELETE]).is_err());
+        assert!(ServerMessage::deserialize(&[SERVER_TOPIC_DELETE, b'a', b'/', b'/']).is_err());
     }
 }

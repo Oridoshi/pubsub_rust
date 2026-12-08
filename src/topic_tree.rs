@@ -256,3 +256,106 @@ impl TopicTree {
         Ok(())
     }
 }
+
+//------------------------//
+// TESTS (PAR IA)
+//------------------------//
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn topic(name: &str) -> TopicName {
+        TopicName::new(name).expect("nom de topic valide")
+    }
+
+    #[test]
+    fn insert_without_create_parent() {
+        let mut tree = TopicTree::new(Some(false));
+
+        // Parent manquant -> erreur et l'arbre reste propre
+        assert!(tree.insert(&topic("meteo/info"), true).is_err());
+        assert!(!tree.is_topic_exist(&topic("meteo")));
+
+        // Création du parent puis de l'enfant
+        let created_root = tree.insert(&topic("meteo"), true).unwrap();
+        assert_eq!(created_root.len(), 1);
+        assert_eq!(created_root[0].0, topic("meteo"));
+
+        let created_child = tree.insert(&topic("meteo/info"), false).unwrap();
+        assert_eq!(created_child.len(), 1);
+        assert_eq!(created_child[0].0, topic("meteo/info"));
+        assert!(!tree.get(&topic("meteo/info")).unwrap().reliable);
+
+        // Doublon refusé
+        assert!(tree.insert(&topic("meteo/info"), true).is_err());
+    }
+
+    #[test]
+    fn insert_with_create_parent() {
+        let mut tree = TopicTree::new(Some(true));
+
+        let created = tree.insert(&topic("a/b/c"), true).unwrap();
+        let names: Vec<&str> = created.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["a", "a/b", "a/b/c"]);
+
+        assert!(tree.is_topic_exist(&topic("a")));
+        assert!(tree.is_topic_exist(&topic("a/b")));
+        assert!(tree.is_topic_exist(&topic("a/b/c")));
+
+        // Ajouter un frère ne recrée pas les parents existants
+        let sibling = tree.insert(&topic("a/b/d"), false).unwrap();
+        assert_eq!(sibling.len(), 1);
+        assert_eq!(sibling[0].0, topic("a/b/d"));
+    }
+
+    #[test]
+    fn start_and_finish_closing_child_then_parent() {
+        let mut tree = TopicTree::new(Some(true));
+        tree.insert(&topic("client/u1/info/hp"), true).unwrap();
+
+        let txs = tree.start_closing(&topic("client/u1")).unwrap();
+        assert_eq!(txs.len(), 3); // client/u1, client/u1/info, client/u1/info/hp
+        assert!(tree.get(&topic("client/u1")).unwrap().closing);
+        assert!(tree.get(&topic("client/u1/info")).unwrap().closing);
+        assert!(tree.get(&topic("client/u1/info/hp")).unwrap().closing);
+
+        // Ordre enfant -> parent
+        tree.finish_closing(&topic("client/u1/info/hp")).unwrap();
+        assert!(!tree.is_topic_exist(&topic("client/u1/info/hp")));
+        assert!(tree.is_topic_exist(&topic("client/u1/info")));
+
+        tree.finish_closing(&topic("client/u1/info")).unwrap();
+        tree.finish_closing(&topic("client/u1")).unwrap();
+
+        assert!(!tree.is_topic_exist(&topic("client/u1")));
+        assert!(tree.is_topic_exist(&topic("client"))); // le parent non fermé reste intact
+        assert!(tree.get_node(&topic("client/u1")).is_none());
+    }
+
+    #[test]
+    fn start_and_finish_closing_parent_then_child() {
+        let mut tree = TopicTree::new(Some(true));
+        tree.insert(&topic("client/u1/info/hp"), true).unwrap();
+        tree.start_closing(&topic("client/u1")).unwrap();
+
+        // Parent finit en premier : son topic disparaît, mais la branche reste pour l'enfant
+        tree.finish_closing(&topic("client/u1")).unwrap();
+        assert!(!tree.is_topic_exist(&topic("client/u1")));
+        assert!(tree.is_topic_exist(&topic("client/u1/info/hp")));
+
+        tree.finish_closing(&topic("client/u1/info")).unwrap();
+        assert!(tree.is_topic_exist(&topic("client/u1/info/hp")));
+
+        // Quand le dernier enfant finit, toute la branche vide est nettoyée en remontant
+        tree.finish_closing(&topic("client/u1/info/hp")).unwrap();
+        assert!(!tree.is_topic_exist(&topic("client/u1/info/hp")));
+        assert!(tree.get_node(&topic("client/u1")).is_none());
+        assert!(tree.is_topic_exist(&topic("client")));
+    }
+
+    #[test]
+    fn start_closing_nonexistent_returns_err() {
+        let mut tree = TopicTree::new(Some(true));
+        assert!(tree.start_closing(&topic("inexistant")).is_err());
+    }
+}
