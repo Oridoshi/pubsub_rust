@@ -20,6 +20,7 @@ pub use common::TopicName;
 pub mod common;           // privé : interne à la lib
 pub mod client;       // public : utilisable de l'extérieur
 pub mod server;
+mod topic_tree;
 
 pub use client::PSClient;
 pub use server::PSServer;

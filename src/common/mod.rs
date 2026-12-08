@@ -97,10 +97,10 @@ pub(crate) enum ClientMessage {
 }
 
 pub(crate) trait ClientMessageHandler {
-    async fn on_create_topic(&self, request_id: u32, topic: TopicName, reliable: bool) -> Result<(), String>;
-    async fn on_subscribe(&self, request_id: u32, topic: TopicName) -> Result<(), String>;
-    async fn on_unsubscribe(&self, request_id: u32, topic: TopicName) -> Result<(), String>;
-    async fn on_publish(&self, request_id: u32, topic: TopicName, message: Vec<u8>) -> Result<(), String>;
+    async fn on_create_topic(&mut self, topic: TopicName, reliable: bool) -> Result<(), String>;
+    async fn on_subscribe(&mut self, topic: TopicName) -> Result<(), String>;
+    async fn on_unsubscribe(&mut self, topic: TopicName) -> Result<(), String>;
+    async fn on_publish(&mut self, topic: TopicName, message: Vec<u8>) -> Result<(), String>;
     async fn on_disconnect(&self) -> Result<(), String> {
         Ok(())
     }
@@ -195,12 +195,12 @@ impl ClientMessage {
         }
     }
 
-    pub async fn handle_message<H: ClientMessageHandler>(&self, handler: &H)-> Result<(), String> {
+    pub async fn handle_message<H: ClientMessageHandler>(&self, handler: &mut H) -> Result<(), String> {
         match self {
-            ClientMessage::CreateTopic(request_id, topic, reliable) => handler.on_create_topic(request_id.clone(), topic.clone(), *reliable).await,
-            ClientMessage::Subscribe(request_id, topic) => handler.on_subscribe(request_id.clone(), topic.clone()).await,
-            ClientMessage::Unsubscribe(request_id, topic) => handler.on_unsubscribe(request_id.clone(), topic.clone()).await,
-            ClientMessage::Publish(request_id, _, payload) => handler.on_publish(request_id.clone(), payload.topic.clone(), payload.data.clone()).await,
+            ClientMessage::CreateTopic(request_id, topic, reliable) => handler.on_create_topic(topic.clone(), *reliable).await,
+            ClientMessage::Subscribe(request_id, topic) => handler.on_subscribe(topic.clone()).await,
+            ClientMessage::Unsubscribe(request_id, topic) => handler.on_unsubscribe(topic.clone()).await,
+            ClientMessage::Publish(request_id, _, payload) => handler.on_publish(payload.topic.clone(), payload.data.clone()).await,
         }
     }
 
@@ -227,29 +227,33 @@ impl ClientMessage {
 //------------------------//
 
 pub(crate) enum ServerMessage {
-    Welcome(Uuid),
+    Welcome(Uuid, TopicName),
     Ack(u32),
     Error(u32, String),
     Publish(PublishPayload),
+    TopicDelete(TopicName),
 }
 
 pub(crate) trait ServerMessageHandler {
     async fn on_ack(&self, request_id: u32) -> Result<(), String>;
     async fn on_error(&self, request_id: u32, topic: String) -> Result<(), String>;
     async fn on_publish(&self, topic: TopicName, message: Vec<u8>) -> Result<(), String>;
+    async fn on_topic_delete(&self, topic: TopicName) -> Result<(), String>;
 }
 
 const SERVER_WELCOME: u8 = 0;
 const SERVER_ACK: u8 = 1;
 const SERVER_ERROR: u8 = 2;
 const SERVER_PUBLISH: u8 = 3;
+const SERVER_TOPIC_DELETE: u8 = 4;
 
 impl ServerMessage {
     pub fn serialize(&self) -> Vec<u8> {
         match self {
-            ServerMessage::Welcome(id) => {
+            ServerMessage::Welcome(id, topic_name) => {
                 let mut data = vec![SERVER_WELCOME];
                 data.extend_from_slice(id.as_bytes());
+                data.extend_from_slice(topic_name.as_str().as_bytes());
                 data
             }
             ServerMessage::Ack(request_id) => {
@@ -270,6 +274,11 @@ impl ServerMessage {
                 data.extend_from_slice(payload.data.as_slice());
                 data
             }
+            ServerMessage::TopicDelete(topic_name) => {
+                let mut data = vec![SERVER_TOPIC_DELETE];
+                data.extend_from_slice(topic_name.as_str().as_bytes());
+                data
+            }
         }
     }
 
@@ -283,7 +292,9 @@ impl ServerMessage {
                     return Err("Invalid Welcome message".to_string());
                 }
                 let id = Uuid::from_slice(&data[1..17]).map_err(|e| e.to_string())?;
-                Ok(ServerMessage::Welcome(id))
+                let topic = String::from_utf8(data[17..].to_vec()).map_err(|e| e.to_string())?;
+                let topic_name = TopicName::new(topic).map_err(|e| format!("Invalid topic name in Welcome message: {}", e))?;
+                Ok(ServerMessage::Welcome(id, topic_name))
             }
             SERVER_ACK => {
                 if data.len() < 5 {
@@ -301,19 +312,25 @@ impl ServerMessage {
                 Ok(ServerMessage::Error(request_id, topic))
             }
             SERVER_PUBLISH => Ok(ServerMessage::Publish(PublishPayload::deserialize(&data[1..])?)),
+            SERVER_TOPIC_DELETE => {
+                let topic = String::from_utf8(data[1..].to_vec()).map_err(|e| e.to_string())?;
+                let topic_name = TopicName::new(topic).map_err(|e| format!("Invalid topic name in TopicDelete message: {}", e))?;
+                Ok(ServerMessage::TopicDelete(topic_name))
+            }
             _ => Err("Unknown message type".to_string()),
         }
     }
 
     pub async fn handle_message<H: ServerMessageHandler>(&self, handler: &H)-> Result<(), String> {
         match self {
-            ServerMessage::Welcome(id) => {
+            ServerMessage::Welcome(id, topic_name) => {
                 error!("Received unexpected Welcome message with id {}", id);
                 Err("Unexpected Welcome message".to_string())
             },
             ServerMessage::Ack(request_id) => handler.on_ack(*request_id).await,
             ServerMessage::Error(request_id, topic) => handler.on_error(*request_id, topic.clone()).await,
             ServerMessage::Publish(payload) => handler.on_publish(payload.topic.clone(), payload.data.clone()).await,
+            ServerMessage::TopicDelete(topic_name) => handler.on_topic_delete(topic_name.clone()).await,
         }
     }
 }

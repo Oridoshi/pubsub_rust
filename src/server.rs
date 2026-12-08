@@ -16,20 +16,27 @@ use crate::common;
 use crate::common::{ClientMessageHandler, TopicName};
 use tokio::sync::{mpsc};
 use uuid::Uuid;
+use crate::topic_tree::{TopicEvent, TopicTree};
 
 type Clients = Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<Client>>>>;
 
-struct Client {
-    id: Uuid,
-    connection: Connection,
-    tx: mpsc::Sender<Vec<u8>>,   // file d'envoi (messages déjà sérialisés)
+pub(crate) struct Client {
+    pub id: Uuid,
+    pub connection: Connection,
+    pub client_root_path: TopicName,
+    pub tx: mpsc::Sender<Vec<u8>>,   // file d'envoi (messages déjà sérialisés)
 }
 
 impl Client {
-    fn new(id: Uuid, connection: Connection, send: quinn::SendStream) -> Self {
+    fn new(id: Uuid, client_root_path: TopicName, connection: Connection, send: quinn::SendStream) -> Self {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         tokio::spawn(Self::writer_task(send, rx));
-        Client { id, connection, tx }
+        Client {
+            id,
+            client_root_path,
+            connection,
+            tx
+        }
     }
 
     async fn writer_task(mut send: quinn::SendStream, mut rx: mpsc::Receiver<Vec<u8>>) {
@@ -42,14 +49,6 @@ impl Client {
         // tous les Sender détruits, ou erreur : on ferme proprement le flux
         let _ = send.finish();
     }
-}
-
-struct Topic {
-    name: TopicName,
-    subscribers: Vec<Arc<Client>>,
-    reliable: bool, // true if the topic is reliable, false if it is not
-
-    tx_in: mpsc::Sender<Vec<u8>>,
 }
 
 /// Options de configuration pour démarrer un [`PSServer`] via [`PSServer::start`].
@@ -66,9 +65,11 @@ pub struct ServOpt {
     pub block: Option<SocketAddr>,
     /// Nombre maximal de connexions simultanées autorisées (`None` = illimité).
     pub connection_limit: Option<usize>,
+    /// Si `true`, la création d'un topic parent est autorisée si le topic demandé n'existe pas.
+    pub create_parent_topic: bool,
+    /// Chemin par défaut pour les topics clients (ex. `"client"`). Les clients peuvent s'y abonner.
+    pub default_client_topic_path: Option<TopicName>,
 }
-
-type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 
 /// Serveur pub/sub QUIC gérant les connexions clients, les topics et la diffusion des messages.
 ///
@@ -83,19 +84,23 @@ type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 /// Les logs sont émis via [`tracing`] (voir la documentation de la crate [`crate`] pour les activer).
 #[derive(Clone)]
 pub struct PSServer {
-    topics: Topics, //hashmap of topics with name as key and topic as value
+    topic_tree: Arc<tokio::sync::Mutex<TopicTree>>, //hashmap of topics with name as key and topic as value
+    default_client_topic_path: TopicName,
     clients: Clients,
 }
+
+const DEFAULT_CLIENT_TOPIC_PATH: &str = "client";
 
 impl PSServer {
     pub fn new() -> Self {
         PSServer {
-            topics: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            topic_tree: Arc::new(tokio::sync::Mutex::new(TopicTree::new(Some(true)))),
+            default_client_topic_path: TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap(), // default topic path for clients to subscribe to, can be changed later
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
-    pub async fn start(&self, options: ServOpt) -> Result<()> {
+    pub async fn start(&mut self, options: ServOpt) -> Result<()> {
         //type cryptographique par défaut pour rustls
         let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -120,6 +125,10 @@ impl PSServer {
             .context("failed to create server endpoint")?;
         info!("listening on {}", endpoint.local_addr()?);
 
+        self.topic_tree.lock().await.set_create_parent(options.create_parent_topic);
+        self.default_client_topic_path = options.default_client_topic_path.unwrap_or_else(|| TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap());
+        let _ = self.create_topic(self.default_client_topic_path.clone(), true).await;
+
         while let Some(conn) = endpoint.accept().await {
             if options
                 .connection_limit
@@ -137,7 +146,7 @@ impl PSServer {
                 }
             } else {
                 info!("accepting connection");
-                let server = self.clone();
+                let mut server = self.clone();
                 tokio::spawn(async move {
                     if let Err(e) = server.handle_connection(conn).await {
                         error!("connection failed: {e}");
@@ -240,58 +249,56 @@ impl PSServer {
 
         Ok((cert_path, key_path))
     }
-    async fn handle_connection(&self, incoming: Incoming) -> Result<()> {
+    async fn handle_connection(&mut self, incoming: Incoming) -> Result<()> {
         let connection = incoming.await?;
         let id = Uuid::new_v4();
+        let client_root_topic = TopicName::new(format!("{}/{}", self.default_client_topic_path.as_str(), id)).map_err(|e| anyhow!("failed to create client root topic name: {}", e))?;
         info!("accepted connection from {} with id {}", connection.remote_address(), id);
 
         let (mut send, mut recv) = connection.open_bi().await?;
 
         // on envoie un message de bienvenue au client avec son ID
-        let welcome = common::ServerMessage::Welcome(id).serialize();
+        let welcome = common::ServerMessage::Welcome(id, client_root_topic.clone()).serialize();
         common::send_message(&mut send, &welcome).await?;
+        self.create_topic(client_root_topic.clone(), true).await.map_err(|e| anyhow!("failed to create client root topic: {}", e))?;
 
-        let client = Arc::new(Client::new(id, connection.clone(), send));
+        let client = Arc::new(Client::new(id, client_root_topic, connection.clone(), send));
         self.clients.lock().await.insert(id, Arc::clone(&client));
 
-        let dgram_handler = ClientMessageHandlerImpl {
+        let mut dgram_handler = ClientMessageHandlerImpl {
             server: self.clone(),
             client: Arc::clone(&client)
         };
 
         let dgram_task = tokio::spawn(async move {
-            let _ = Self::read_loop_dgram(&dgram_handler).await;
+            let _ = Self::read_loop_dgram(&mut dgram_handler).await;
         });//TODO: voir si faire handle custom
 
-        let handler = ClientMessageHandlerImpl {
+        let mut handler = ClientMessageHandlerImpl {
             server: self.clone(),
             client: Arc::clone(&client),
         };
-        let result = Self::read_loop(&handler, &mut recv).await;
+        let result = Self::read_loop(&mut handler, &mut recv).await;
 
         // nettoyage dans tous les cas
         dgram_task.abort();
         self.clients.lock().await.remove(&id);
 
         {
-            let mut topics = self.topics.lock().await;
-            topics.retain(|name, t| {
-                let before = t.subscribers.len();
-                t.subscribers.retain(|c| c.id != id);
-                let was_subscribed = t.subscribers.len() != before;
-                let remove = was_subscribed && t.subscribers.is_empty();
-                
-                let name = name.as_str();
-                if remove { info!("Topic {name} supprimé : plus d'abonnés"); }
-                !remove
-            });
+            match self.topic_tree.lock().await.unsubscribe_all(id) {
+                Ok(_) => info!("client {} unsubscribed from all topics", id),
+                Err(e) => error!("failed to unsubscribe client {} from all topics: {}", id, e),
+            }
+
+            let _ = self.delete_topic(client.client_root_path.clone()).await;
         }   // verrou relâché ici
+
 
         connection.close(0u32.into(), b"bye");
 
         result
     }
-    async fn read_loop(handler: &ClientMessageHandlerImpl, recv: &mut RecvStream) -> Result<()> {
+    async fn read_loop(handler: &mut ClientMessageHandlerImpl, recv: &mut RecvStream) -> Result<()> {
         let id = handler.client.id;
         loop {
             let Some(data) = common::read_message(recv).await? else {
@@ -322,7 +329,7 @@ impl PSServer {
         }
     }
 
-    async fn read_loop_dgram(handler: &ClientMessageHandlerImpl) -> Result<()> {
+    async fn read_loop_dgram(handler: &mut ClientMessageHandlerImpl) -> Result<()> {
         loop {
             match handler.client.connection.read_datagram().await {
                 Ok(bytes) => {
@@ -345,7 +352,7 @@ impl PSServer {
         }
     }
 
-    async fn inbox_worker(mut rx: mpsc::Receiver<Vec<u8>>, tx_out: mpsc::Sender<Vec<u8>>) {
+    async fn inbox_worker(mut rx: mpsc::Receiver<TopicEvent>, tx_out: mpsc::Sender<TopicEvent>) {
         while let Some(msg) = rx.recv().await {
             // transformation / filtrage / job éventuel ici
             if tx_out.send(msg).await.is_err() { break; }
@@ -353,20 +360,36 @@ impl PSServer {
         // rx fermé (plus de Sender) : on sort, ce qui ferme tx_out et arrête l'étage suivant
     }
 
-    async fn outbox_worker(server: PSServer, name: TopicName, mut rx: mpsc::Receiver<Vec<u8>>) {
+    async fn outbox_worker(self, topic_name: TopicName, mut rx: mpsc::Receiver<TopicEvent>) {
         while let Some(msg) = rx.recv().await {
             let (subs, reliable) = {
-                let topics = server.topics.lock().await;
-                match topics.get(&name) {
-                    Some(t) => (t.subscribers.clone(), t.reliable),
+                match self.topic_tree.lock().await.get(&topic_name) {
+                    Some(topic) => (topic.subscribers.clone(), topic.reliable),
                     None => return,
                 }
             };
-            let msg = common::PublishPayload { topic: name.clone(), data: msg };
-            let data = common::ServerMessage::Publish(msg).serialize();
+
+            let mut is_delete = false;
+
+            let data = match msg {
+                TopicEvent::Message(data) =>{
+                    let payload = common::PublishPayload {
+                        topic: topic_name.clone(),
+                        data,
+                    };
+
+                    common::ServerMessage::Publish(payload).serialize()
+                },
+                TopicEvent::Delete() => {
+                    self.topic_tree.lock().await.finish_closing(&topic_name).ok();
+                    is_delete = true;
+                    common::ServerMessage::TopicDelete(topic_name.clone()).serialize()
+                }
+            };
 
             for sub in &subs {
-                if reliable {
+                let sub = sub.1.clone();
+                if reliable || is_delete {
                     match sub.tx.try_send(data.clone()) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -380,23 +403,11 @@ impl PSServer {
                     error!("datagramme échoué : {e}");
                 }
             }
-        }
-    }
 
-    ///check if the topic has any subscribers, if yes do nothing, if no, delete the topic, if the topic does not exist, return an error
-    async fn delete_topic(&self, topic: TopicName) -> std::result::Result<(), String> {
-        let mut topics = self.topics.lock().await;
-        if let Some(t) = topics.get(&topic) {
-            if t.subscribers.is_empty() {
-                topics.remove(&topic);
-                info!("Topic {} deleted because it has no subscribers", topic.as_str());
-                Ok(())
-            } else {
-                info!("Topic {} not deleted because it has subscribers", topic.as_str());
-                Ok(())
+            if is_delete {
+                info!("Topic {} deleted", topic_name.as_str());
+                break
             }
-        } else {
-            Err(format!("Topic {} does not exist", topic.as_str()))
         }
     }
 
@@ -411,6 +422,102 @@ impl PSServer {
         let data = msg.serialize();
         client.tx.send(data).await.map_err(|e| anyhow!("failed to send ack message: {e}"))
     }
+
+    async fn can_delete(&self, topic_name: &TopicName) -> bool {
+        match self.topic_tree.lock().await.get(topic_name) {
+            Some(t) => true,
+            None => false,
+        }
+    }
+
+    ///check if the topic has any subscribers, if yes do nothing, if no, delete the topic, if the topic does not exist, return an error
+    pub async fn delete_topic(&self, topic_name: TopicName) -> std::result::Result<(), String> {
+        if (!self.can_delete(&topic_name).await) {
+            return Err(format!("Can't delete topic {} because it does not exist", topic_name.as_str()));
+        }
+
+        let tx_list = self.topic_tree.lock().await.start_closing(&topic_name)?;
+
+        for tx in tx_list {
+            let _ = tx.send(TopicEvent::Delete()).await;
+        }
+
+        Ok(())
+    }
+
+    pub async fn create_topic(&self, topic_name: TopicName, reliable: bool) -> Result<(), String> {
+        let created_topics = {
+            match self.topic_tree.lock().await.insert(&topic_name, reliable) {
+                Ok(topics) => topics,
+                Err(e) => {
+                    return Err(e);
+                }
+            }
+        };
+
+        for (topic_name, rx_in) in created_topics {
+            let (tx_out, rx_out) = mpsc::channel::<TopicEvent>(1024);
+
+            tokio::spawn(PSServer::inbox_worker(rx_in, tx_out));
+            tokio::spawn(PSServer::outbox_worker(self.clone(), topic_name.clone(), rx_out));
+
+            info!("Topic {} created (reliable: {})", topic_name.as_str(), reliable);
+        }
+
+        Ok(())
+    }
+
+    pub async fn publish(&self, topic_name: TopicName, message: Vec<u8>) -> Result<(), String> {
+        // on clone le Sender sous verrou court, puis on envoie HORS verrou
+        let tx_in = match self.topic_tree.lock().await.get(&topic_name) {
+            Some(t) => {
+                if t.closing {
+                    let err_msg = format!("Topic {} is closing, cannot publish", topic_name.as_str());
+                    return Err(err_msg);
+                }
+
+                t.tx_in.clone()
+            },
+            None => {
+                let err_msg = format!("Topic {} does not exist", topic_name.as_str());
+                return Err(err_msg);
+            }
+        };
+
+        let message = TopicEvent::Message(message);
+        match tx_in.send(message).await {
+            Ok(_) => {
+                Ok(())
+            }
+            Err(e) => {
+                let err_msg = format!("Failed to publish message to topic {}: {}", topic_name.as_str(), e);
+                Err(err_msg)
+            }
+        }
+    }//TODO: VOIR SI REMPLACER TRY_SEND PAR TIMEOUT
+
+    pub async fn subscribe_client(&self, client_id: Uuid, topic_name: &TopicName) -> Result<(), String> {
+        let client = self.clients.lock().await.get(&client_id).cloned()
+            .ok_or_else(|| format!("Client Uuid {client_id} is not valid"))?;
+
+        self.topic_tree.lock().await.subscribe(topic_name, client)
+            .map_err(|e| format!("Client {client_id} failed to subscribe to topic {}: {e}", topic_name.as_str()))?;
+
+        info!("Client {client_id} subscribed to topic {}", topic_name.as_str());
+        Ok(())
+    }
+
+    pub async fn unsubscribe_client(&self, client_id: Uuid, topic_name: &TopicName){
+        let mut tree = self.topic_tree.lock().await;
+        match tree.unsubscribe(topic_name, client_id) {
+            Ok(_) => {
+                info!("Client {client_id} unsubscribed from topic {}", topic_name.as_str());
+            }
+            Err(e) => {
+                error!("Client {client_id} failed to unsubscribe from topic {}: {}", topic_name.as_str(), e);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -420,67 +527,44 @@ struct ClientMessageHandlerImpl {
 }
 
 impl ClientMessageHandler for ClientMessageHandlerImpl {
-    async fn on_create_topic(&self, request_id: u32, topic: TopicName, reliable: bool) -> Result<(), String> {
-        let (tx_in, rx_in) = mpsc::channel::<Vec<u8>>(1024);
-        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>(1024);
+    async fn on_create_topic(&mut self,topic_name: TopicName, reliable: bool) -> Result<(), String> {
+        let full_topic_name = TopicName::new(format!("{}/{}", self.client.client_root_path.as_str(), topic_name.as_str()))
+            .map_err(|e| format!("Nom de topic invalide '{}': {}", topic_name.as_str(), e))?;
 
-        {
-            let mut topics = self.server.topics.lock().await;
-            if topics.contains_key(&topic) {
-                return Err(format!("Topic {} already exists", topic.as_str()));
-            }
-            topics.insert(topic.clone(), Topic {
-                name: topic.clone(),
-                subscribers: Vec::new(),
-                reliable,
-                tx_in,
-            });
-        }   // verrou relâché
-
-        tokio::spawn(PSServer::inbox_worker(rx_in, tx_out));
-        tokio::spawn(PSServer::outbox_worker(self.server.clone(), topic.clone(), rx_out));
-
-        info!("Topic {} created (reliable: {})", topic.as_str(), reliable);
-        Ok(())
+        self.server.create_topic(full_topic_name, reliable).await
     }
 
-    async fn on_subscribe(&self, request_id: u32, topic: TopicName) -> std::result::Result<(), String> {
-        let mut topics = self.server.topics.lock().await;
-        if let Some(t) = topics.get_mut(&topic) {
-            let id = self.client.id;
-            if !t.subscribers.iter().any(|c| c.id == id) { t.subscribers.push(Arc::clone(&self.client)) };
-
-            info!("Client {} subscribed to topic {}", id, topic.as_str());
-            Ok(())
-        } else {
-            Err(format!("Topic {} does not exist", topic.as_str()))
+    async fn on_subscribe(&mut self,topic: TopicName) -> std::result::Result<(), String> {
+        match self.server.topic_tree.lock().await.subscribe(&topic, Arc::clone(&self.client)) {
+            Ok(_) => {
+                info!("Client {} subscribed to topic {}", self.client.id, topic.as_str());
+                Ok(())
+            }
+            Err(_) => {
+                let err_msg = format!("Topic {} does not exist", topic.as_str());
+                Err(err_msg)
+            }
         }
     }
 
-    async fn on_unsubscribe(&self, request_id: u32, topic: TopicName) -> std::result::Result<(), String> {
-        let mut topics = self.server.topics.lock().await;
-        if let Some(t) = topics.get_mut(&topic) && t.subscribers.iter().any(|c| c.id == self.client.id) {
-            t.subscribers.retain(|c| c.id != self.client.id);
-            info!("Client {} unsubscribed from topic {}", self.client.id, topic.as_str());
-
-            drop(topics);
-            self.server.delete_topic(topic).await?;
-            Ok(())
-        } else {
-            Err(format!("Topic {} does not exist", topic.as_str()))
+    async fn on_unsubscribe(&mut self, topic: TopicName) -> std::result::Result<(), String> {
+        match self.server.topic_tree.lock().await.unsubscribe(&topic, self.client.id) {
+            Ok(_) => {
+                info!("Client {} unsubscribed from topic {}", self.client.id, topic.as_str());
+                Ok(())
+            }
+            Err(_) => {
+                let err_msg = format!("Topic {} does not exist", topic.as_str());
+                Err(err_msg)
+            }
         }
     }
 
     ///put the message in the inbox of the topic, if the topic exists, otherwise return an error
-    async fn on_publish(&self, request_id: u32, topic: TopicName, message: Vec<u8>) -> Result<(), String> {
-        // on clone le Sender sous verrou court, puis on envoie HORS verrou
-        let tx = {
-            let topics = self.server.topics.lock().await;
-            topics.get(&topic).ok_or(format!("Topic {} does not exist", topic.as_str()))?.tx_in.clone()
-        };
-        tx.try_send(message).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => "topic saturé".to_string(),
-            mpsc::error::TrySendError::Closed(_) => "topic fermé".to_string(),
-        })
-    }//TODO: VOIR SI REMPLACER TRY_SEND PAR TIMEOUT
+    async fn on_publish(&mut self, topic_name: TopicName, message: Vec<u8>) -> Result<(), String> {
+        let full_topic_name = TopicName::new(format!("{}/{}", self.client.client_root_path.as_str(), topic_name.as_str()))
+            .map_err(|e| format!("Nom de topic invalide '{}': {}", topic_name.as_str(), e))?;
+
+        self.server.publish(full_topic_name, message).await
+    }
 }

@@ -64,6 +64,7 @@ type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 #[derive(Clone)]
 pub struct PSClient {
     pub id: Option<Uuid>,
+    pub topic_name: Option<TopicName>,
 
     server: Option<Arc<Server>>,
     /// Boîtes de réception locales indexées par nom de topic.
@@ -78,6 +79,7 @@ impl PSClient {
     pub fn new() -> Self {
         PSClient {
             id: None,
+            topic_name: None,
             server: None,
             topics: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -145,13 +147,14 @@ impl PSClient {
         let Some(data) = common::read_message(&mut recv).await? else {
             bail!("Connexion fermée avant réception du Welcome");
         };
-        let common::ServerMessage::Welcome(id) =
+        let common::ServerMessage::Welcome(id, topic_name) =
             common::ServerMessage::deserialize(&data).map_err(|e| anyhow!(e))?
         else {
             bail!("Premier message attendu : Welcome");
         };
         self.id = Some(id);
-        info!("Welcome reçu, client_id = {id}");
+        self.topic_name = Some(topic_name.clone());
+        info!("Received Welcome message with id: {}, my topic_name: {}", id, topic_name.as_str());
 
         //store the server connection and endpoint in the PSClient struct
         let server = Arc::new(Server {
@@ -349,5 +352,14 @@ impl ServerMessageHandler for ServerMessageHandlerImpl {
         self.client.notify.notify_waiters();
 
         Ok(())
-    }//TODO: a tester dans prog test, pour voir si le message est bien reçu et stocké dans l'inbox du topic
+    }
+
+    async fn on_topic_delete(&self, topic: TopicName) -> std::result::Result<(), String> {
+        info!("Received topic delete for topic {}", topic.as_str());
+
+        self.client.topics.lock().await.remove(&topic);
+        self.client.notify.notify_waiters();
+
+        Ok(())
+    }
 }
