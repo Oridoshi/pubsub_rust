@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 use std::collections::{HashMap};
+use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::pki_types::pem::PemObject;
@@ -25,6 +26,7 @@ pub(crate) struct Client {
     pub info: ClientInfo,
     pub connection: Connection,
     pub tx: mpsc::Sender<Vec<u8>>,   // file d'envoi (messages déjà sérialisés)
+    pub limiter: std::sync::Mutex<RateLimiter>,
 }
 
 impl Client {
@@ -36,10 +38,12 @@ impl Client {
             client_root_path: client_root_path.clone(),
             remote_addr: connection.remote_address(),
         };
+        let limiter = std::sync::Mutex::new(RateLimiter::new());
         Client {
             info,
             connection,
-            tx
+            tx,
+            limiter,
         }
     }
 
@@ -62,6 +66,36 @@ impl Client {
     }
 }
 
+pub struct ClientQuotas {
+    pub max_topics: usize,
+    pub max_depth: usize,
+    pub max_message_size: usize,
+    pub max_message_per_sec: u32,
+}
+
+pub(crate) struct RateLimiter {
+    window_start: Instant,
+    count: u32,
+}
+
+impl RateLimiter {
+    fn new() -> Self {
+        Self { window_start: Instant::now(), count: 0 }
+    }
+
+    fn check(&mut self, max_per_sec: u32) -> bool {
+        if self.window_start.elapsed() >= Duration::from_secs(1) {
+            self.window_start = Instant::now();
+            self.count = 0;
+        }
+        if self.count >= max_per_sec {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
 /// Options de configuration pour démarrer un [`PSServer`] via [`PSServer::start`].
 pub struct ServOpt {
     /// Chemin vers la clé privée TLS du serveur (format DER ou PEM).
@@ -80,6 +114,8 @@ pub struct ServOpt {
     pub create_parent_topic: bool,
     /// Chemin par défaut pour les topics clients (ex. `"client"`). Les clients peuvent s'y abonner.
     pub default_client_topic_path: Option<TopicName>,
+
+    pub client_quotas: Option<Arc<ClientQuotas>>,
     /// Politique d'accès pour les clients (implémentation de [`AccessPolicy`]). Défaut : [`AllowAllPolicy`].
     pub client_policy: Option<Arc<dyn AccessPolicy>>,
     /// Politique d'accès pour les services (implémentation de [`AccessPolicy`]). Défaut : [`AllowAllPolicy`].
@@ -102,11 +138,22 @@ pub struct PSServer {
     topic_tree: Arc<tokio::sync::Mutex<TopicTree>>, //hashmap of topics with name as key and topic as value
     default_client_topic_path: TopicName,
     clients: Clients,
+    client_quotas: Arc<ClientQuotas>,
     client_policy: Arc<dyn AccessPolicy>,
     service_policy: Arc<dyn AccessPolicy>,
 }
 
 const DEFAULT_CLIENT_TOPIC_PATH: &str = "client";
+const DEFAULT_CLIENT_QUOTAS: ClientQuotas = ClientQuotas {
+    max_topics: 100,
+    max_depth: 10,
+    max_message_size: 1024 * 1024, // 1 MB
+    max_message_per_sec: 1000,
+};
+fn default_client_policy() -> Arc<dyn AccessPolicy> {
+    Arc::new(AllowAllPolicy)
+}
+
 
 impl PSServer {
     pub fn new() -> Self {
@@ -114,7 +161,8 @@ impl PSServer {
             topic_tree: Arc::new(tokio::sync::Mutex::new(TopicTree::new(Some(true)))),
             default_client_topic_path: TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap(), // default topic path for clients to subscribe to, can be changed later
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            client_policy: Arc::new(AllowAllPolicy),
+            client_quotas: Arc::new(DEFAULT_CLIENT_QUOTAS),
+            client_policy: default_client_policy(),
             service_policy: Arc::new(AllowAllPolicy),
         }
     }
@@ -144,13 +192,15 @@ impl PSServer {
             .context("failed to create server endpoint")?;
         info!("listening on {}", endpoint.local_addr()?);
 
-        //default client topic path
+        //default client topic path and setting
         self.topic_tree.lock().await.set_create_parent(options.create_parent_topic);
         self.default_client_topic_path = options.default_client_topic_path.unwrap_or_else(|| TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap());
         let _ = self.create_topic(self.default_client_topic_path.clone(), true).await;
 
+        self.client_quotas = options.client_quotas.unwrap_or_else(|| Arc::new(DEFAULT_CLIENT_QUOTAS));
+
         //policy
-        self.client_policy = options.client_policy.unwrap_or_else(|| Arc::new(AllowAllPolicy));
+        self.client_policy = options.client_policy.unwrap_or_else(|| default_client_policy());
         self.service_policy = options.service_policy.unwrap_or_else(|| Arc::new(AllowAllPolicy));
 
         while let Some(conn) = endpoint.accept().await {
@@ -553,9 +603,22 @@ struct ClientMessageHandlerImpl {
 impl ClientMessageHandler for ClientMessageHandlerImpl {
     async fn on_create_topic(&mut self,topic_name: TopicName, reliable: bool) -> Result<(), String> {
         let full_topic_name = self.client.get_full_topic_name(&topic_name)?;
-        
+
         if !self.server.client_policy.can_create_topic(&self.client.info, &full_topic_name) {
             let err_msg = format!("Client {} is not allowed to create topic {}", self.client.info.id, topic_name.as_str());
+            return Err(err_msg);
+        }
+
+        if self.server.client_quotas.max_topics > 0 {
+            let client_topics_count = self.server.topic_tree.lock().await.count_childrens_topics(&self.client.info.client_root_path);
+            if client_topics_count >= self.server.client_quotas.max_topics {
+                let err_msg = format!("Client {} has reached the maximum number of topics ({})", self.client.info.id, self.server.client_quotas.max_topics);
+                return Err(err_msg);
+            }
+        }
+
+        if full_topic_name.depth() > self.server.client_quotas.max_depth {
+            let err_msg = format!("Topic {} exceeds the maximum depth ({})", full_topic_name.as_str(), self.server.client_quotas.max_depth);
             return Err(err_msg);
         }
 
@@ -598,9 +661,19 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
     ///put the message in the inbox of the topic, if the topic exists, otherwise return an error
     async fn on_publish(&mut self, topic_name: TopicName, message: Vec<u8>) -> Result<(), String> {
         let full_topic_name = self.client.get_full_topic_name(&topic_name)?;
-        
+
         if !self.server.client_policy.can_publish(&self.client.info, &full_topic_name) {
             let err_msg = format!("Client {} is not allowed to publish to topic {}", self.client.info.id, topic_name.as_str());
+            return Err(err_msg);
+        }
+
+        if message.len() > self.server.client_quotas.max_message_size {
+            let err_msg = format!("Message size {} exceeds the maximum allowed size {}", message.len(), self.server.client_quotas.max_message_size);
+            return Err(err_msg);
+        }
+
+        if !self.client.limiter.lock().unwrap().check(self.server.client_quotas.max_message_per_sec) {
+            let err_msg = format!("Client {} exceeded the maximum message rate of {} messages per second", self.client.info.id, self.server.client_quotas.max_message_per_sec);
             return Err(err_msg);
         }
 

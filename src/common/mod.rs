@@ -60,6 +60,8 @@ impl TopicName {
     }
 
     pub fn as_str(&self) -> &str { &self.0 }
+    
+    pub fn depth(&self) -> usize { self.0.split('/').count() }
 }
 
 /// Partagé par les deux directions

@@ -169,6 +169,25 @@ impl TopicTree {
         
         current_node.topic.is_some()
     }
+    
+    pub fn count_childrens_topics(&self, topic: &TopicName) -> usize {
+        let node = self.get_node(topic);
+        if let Some(node) = node {
+            fn count_children(node: &TopicNode) -> usize {
+                let mut count = 0;
+                if node.topic.is_some() {
+                    count += 1;
+                }
+                for child in node.children.values() {
+                    count += count_children(child);
+                }
+                count
+            }
+            count_children(node)
+        } else {
+            0
+        }
+    }
 
 //-----------------------------//
 //Closing/Delete Section
