@@ -15,12 +15,14 @@
 //!        .init();
 //! ```
 
-pub use common::TopicName;
 
 pub mod common;           // privé : interne à la lib
 pub mod client;       // public : utilisable de l'extérieur
 pub mod server;
 mod topic_tree;
+mod access;
 
 pub use client::PSClient;
 pub use server::PSServer;
+pub use common::TopicName;
+pub use access::{ClientInfo, AccessPolicy, AllowAllPolicy, DenyAllPolicy};

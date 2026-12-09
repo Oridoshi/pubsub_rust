@@ -222,15 +222,15 @@ impl TopicTree {
                 return Err(format!("Le topic '{}' est en cours de fermeture", topic.name.as_str()));
             }
 
-            if topic.subscribers.contains_key(&client.id) {
-                return Err(format!("Le client '{}' est déjà abonné au topic '{}'", client.id, topic.name.as_str()));
+            if topic.subscribers.contains_key(&client.info.id) {
+                return Err(format!("Le client '{}' est déjà abonné au topic '{}'", client.info.id, topic.name.as_str()));
             }
         } else {
             return Err(format!("Le topic '{}' n'existe pas", topic.as_str()));
         }
 
         let topic = self.get_mut(topic).ok_or_else(|| format!("Le topic '{}' n'existe pas", topic.as_str()))?;
-        topic.subscribers.insert(client.id, client);
+        topic.subscribers.insert(client.info.id, client);
 
         Ok(())
     }

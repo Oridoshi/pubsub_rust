@@ -17,13 +17,13 @@ use crate::common::{ClientMessageHandler, TopicName};
 use tokio::sync::{mpsc};
 use uuid::Uuid;
 use crate::topic_tree::{TopicEvent, TopicTree};
+use crate::access::{ClientInfo, AccessPolicy, AllowAllPolicy};
 
 type Clients = Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<Client>>>>;
 
 pub(crate) struct Client {
-    pub id: Uuid,
+    pub info: ClientInfo,
     pub connection: Connection,
-    pub client_root_path: TopicName,
     pub tx: mpsc::Sender<Vec<u8>>,   // file d'envoi (messages déjà sérialisés)
 }
 
@@ -31,9 +31,13 @@ impl Client {
     fn new(id: Uuid, client_root_path: TopicName, connection: Connection, send: quinn::SendStream) -> Self {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         tokio::spawn(Self::writer_task(send, rx));
-        Client {
+        let info = ClientInfo {
             id,
-            client_root_path,
+            client_root_path: client_root_path.clone(),
+            remote_addr: connection.remote_address(),
+        };
+        Client {
+            info,
             connection,
             tx
         }
@@ -48,6 +52,13 @@ impl Client {
         }
         // tous les Sender détruits, ou erreur : on ferme proprement le flux
         let _ = send.finish();
+    }
+
+    fn get_full_topic_name(&self, topic_name: &TopicName) -> Result<TopicName, String> {
+        let full_topic_name = TopicName::new(format!("{}/{}", self.info.client_root_path.as_str(), topic_name.as_str()))
+            .map_err(|e| format!("Nom de topic invalide '{}': {}", topic_name.as_str(), e))?;
+
+        Ok(full_topic_name)
     }
 }
 
@@ -69,6 +80,10 @@ pub struct ServOpt {
     pub create_parent_topic: bool,
     /// Chemin par défaut pour les topics clients (ex. `"client"`). Les clients peuvent s'y abonner.
     pub default_client_topic_path: Option<TopicName>,
+    /// Politique d'accès pour les clients (implémentation de [`AccessPolicy`]). Défaut : [`AllowAllPolicy`].
+    pub client_policy: Option<Arc<dyn AccessPolicy>>,
+    /// Politique d'accès pour les services (implémentation de [`AccessPolicy`]). Défaut : [`AllowAllPolicy`].
+    pub service_policy: Option<Arc<dyn AccessPolicy>>,
 }
 
 /// Serveur pub/sub QUIC gérant les connexions clients, les topics et la diffusion des messages.
@@ -87,6 +102,8 @@ pub struct PSServer {
     topic_tree: Arc<tokio::sync::Mutex<TopicTree>>, //hashmap of topics with name as key and topic as value
     default_client_topic_path: TopicName,
     clients: Clients,
+    client_policy: Arc<dyn AccessPolicy>,
+    service_policy: Arc<dyn AccessPolicy>,
 }
 
 const DEFAULT_CLIENT_TOPIC_PATH: &str = "client";
@@ -97,6 +114,8 @@ impl PSServer {
             topic_tree: Arc::new(tokio::sync::Mutex::new(TopicTree::new(Some(true)))),
             default_client_topic_path: TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap(), // default topic path for clients to subscribe to, can be changed later
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            client_policy: Arc::new(AllowAllPolicy),
+            service_policy: Arc::new(AllowAllPolicy),
         }
     }
 
@@ -125,9 +144,14 @@ impl PSServer {
             .context("failed to create server endpoint")?;
         info!("listening on {}", endpoint.local_addr()?);
 
+        //default client topic path
         self.topic_tree.lock().await.set_create_parent(options.create_parent_topic);
         self.default_client_topic_path = options.default_client_topic_path.unwrap_or_else(|| TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap());
         let _ = self.create_topic(self.default_client_topic_path.clone(), true).await;
+
+        //policy
+        self.client_policy = options.client_policy.unwrap_or_else(|| Arc::new(AllowAllPolicy));
+        self.service_policy = options.service_policy.unwrap_or_else(|| Arc::new(AllowAllPolicy));
 
         while let Some(conn) = endpoint.accept().await {
             if options
@@ -290,7 +314,7 @@ impl PSServer {
                 Err(e) => error!("failed to unsubscribe client {} from all topics: {}", id, e),
             }
 
-            let _ = self.delete_topic(client.client_root_path.clone()).await;
+            let _ = self.delete_topic(client.info.client_root_path.clone()).await;
         }   // verrou relâché ici
 
 
@@ -299,7 +323,7 @@ impl PSServer {
         result
     }
     async fn read_loop(handler: &mut ClientMessageHandlerImpl, recv: &mut RecvStream) -> Result<()> {
-        let id = handler.client.id;
+        let id = handler.client.info.id;
         loop {
             let Some(data) = common::read_message(recv).await? else {
                 info!("client {id} closed its stream");
@@ -345,7 +369,7 @@ impl PSServer {
                     }
                 }
                 Err(_) => {
-                    info!("client {} closed its datagram stream", handler.client.id);
+                    info!("client {} closed its datagram stream", handler.client.info.id);
                     return Ok(());
                 }
             }
@@ -393,7 +417,7 @@ impl PSServer {
                     match sub.tx.try_send(data.clone()) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            error!("client {} trop lent, message jeté", sub.id);
+                            error!("client {} trop lent, message jeté", sub.info.id);
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             // tâche d'écriture morte : le client sera nettoyé par handle_connection
@@ -528,16 +552,25 @@ struct ClientMessageHandlerImpl {
 
 impl ClientMessageHandler for ClientMessageHandlerImpl {
     async fn on_create_topic(&mut self,topic_name: TopicName, reliable: bool) -> Result<(), String> {
-        let full_topic_name = TopicName::new(format!("{}/{}", self.client.client_root_path.as_str(), topic_name.as_str()))
-            .map_err(|e| format!("Nom de topic invalide '{}': {}", topic_name.as_str(), e))?;
+        let full_topic_name = self.client.get_full_topic_name(&topic_name)?;
+        
+        if !self.server.client_policy.can_create_topic(&self.client.info, &full_topic_name) {
+            let err_msg = format!("Client {} is not allowed to create topic {}", self.client.info.id, topic_name.as_str());
+            return Err(err_msg);
+        }
 
         self.server.create_topic(full_topic_name, reliable).await
     }
 
     async fn on_subscribe(&mut self,topic: TopicName) -> std::result::Result<(), String> {
+        if !self.server.client_policy.can_subscribe(&self.client.info, &topic) {
+            let err_msg = format!("Client {} is not allowed to subscribe to topic {}", self.client.info.id, topic.as_str());
+            return Err(err_msg);
+        }
+
         match self.server.topic_tree.lock().await.subscribe(&topic, Arc::clone(&self.client)) {
             Ok(_) => {
-                info!("Client {} subscribed to topic {}", self.client.id, topic.as_str());
+                info!("Client {} subscribed to topic {}", self.client.info.id, topic.as_str());
                 Ok(())
             }
             Err(_) => {
@@ -548,9 +581,11 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
     }
 
     async fn on_unsubscribe(&mut self, topic: TopicName) -> std::result::Result<(), String> {
-        match self.server.topic_tree.lock().await.unsubscribe(&topic, self.client.id) {
+
+
+        match self.server.topic_tree.lock().await.unsubscribe(&topic, self.client.info.id) {
             Ok(_) => {
-                info!("Client {} unsubscribed from topic {}", self.client.id, topic.as_str());
+                info!("Client {} unsubscribed from topic {}", self.client.info.id, topic.as_str());
                 Ok(())
             }
             Err(_) => {
@@ -562,8 +597,12 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
 
     ///put the message in the inbox of the topic, if the topic exists, otherwise return an error
     async fn on_publish(&mut self, topic_name: TopicName, message: Vec<u8>) -> Result<(), String> {
-        let full_topic_name = TopicName::new(format!("{}/{}", self.client.client_root_path.as_str(), topic_name.as_str()))
-            .map_err(|e| format!("Nom de topic invalide '{}': {}", topic_name.as_str(), e))?;
+        let full_topic_name = self.client.get_full_topic_name(&topic_name)?;
+        
+        if !self.server.client_policy.can_publish(&self.client.info, &full_topic_name) {
+            let err_msg = format!("Client {} is not allowed to publish to topic {}", self.client.info.id, topic_name.as_str());
+            return Err(err_msg);
+        }
 
         self.server.publish(full_topic_name, message).await
     }
