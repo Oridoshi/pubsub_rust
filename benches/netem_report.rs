@@ -15,8 +15,7 @@ mod harness;
 
 use harness::netem::{NetProfile, spawn_proxy};
 use hdrhistogram::Histogram;
-use pubsub::PSClient;
-use pubsub::common::TopicName;
+use pubsub::{PSClient, TopicFilter, TopicName};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -151,13 +150,15 @@ async fn run_profile(
     let dgr = TopicName::new(&dgr_name).expect("topic valide");
     let rel_full = harness::full_topic(&clients[0], &rel_name);
     let dgr_full = harness::full_topic(&clients[0], &dgr_name);
+    let rel_filter = TopicFilter::new(rel_full.as_str()).expect("filtre valide");
+    let dgr_filter = TopicFilter::new(dgr_full.as_str()).expect("filtre valide");
     let mut seq = 0u64;
 
     // --- 2) Création des topics dans le sous-arbre du client 0, puis confirmation avant les Subscribe ---
     // Sans cette confirmation, un Subscribe d'un autre client pourrait arriver avant CreateTopic.
-    for (topic_rel, topic_full, reliable) in [(&rel, &rel_full, true), (&dgr, &dgr_full, false)] {
+    for (topic_rel, topic_filter, reliable) in [(&rel, &rel_filter, true), (&dgr, &dgr_filter, false)] {
         clients[0].create_topic(topic_rel, reliable).await.unwrap();
-        clients[0].subscribe(topic_full).await.unwrap();
+        clients[0].subscribe(topic_filter).await.unwrap();
     }
     seq += 1;
     publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
@@ -170,11 +171,11 @@ async fn run_profile(
     let mut sub_set = JoinSet::new();
     for c in clients.iter().skip(1) {
         let c = c.clone();
-        let rel_full = rel_full.clone();
-        let dgr_full = dgr_full.clone();
+        let rel_filter = rel_filter.clone();
+        let dgr_filter = dgr_filter.clone();
         sub_set.spawn(async move {
-            c.subscribe(&rel_full).await.unwrap();
-            c.subscribe(&dgr_full).await.unwrap();
+            c.subscribe(&rel_filter).await.unwrap();
+            c.subscribe(&dgr_filter).await.unwrap();
         });
     }
     while let Some(res) = sub_set.join_next().await {

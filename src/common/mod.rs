@@ -60,7 +60,7 @@ impl TopicName {
     }
 
     pub fn as_str(&self) -> &str { &self.0 }
-    
+
     pub fn depth(&self) -> usize { self.0.split('/').count() }
 }
 
@@ -84,6 +84,69 @@ impl PublishPayload {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct TopicFilter(String);
+impl TopicFilter {
+    pub fn new(s: impl Into<String>) -> Result<Self, String> {
+        let s = s.into();
+        if s.is_empty() || s.len() > TopicName::MAX_TOPIC_LEN {
+            return Err("longueur de filtre invalide".into());
+        }
+        if s.contains('\0') {
+            return Err("caractère interdit dans le filtre".into());
+        }
+
+        let mut depth = 0;
+        let segs: Vec<&str> = s.split('/').collect();
+        for (i, &seg) in segs.iter().enumerate() {
+            depth += 1;
+            if depth > TopicName::MAX_DEPTH {
+                return Err("profondeur maximale dépassée".into());
+            }
+            if seg.is_empty() || seg.len() > TopicName::MAX_SEGMENT_LEN || seg == "." || seg == ".." {
+                return Err(format!("segment de filtre invalide : '{seg}'"));
+            }
+            if seg != "+" && seg != "#" && (seg.contains('+') || seg.contains('#')) {
+                return Err(format!("caractère joker mal placé dans le segment : '{seg}'"));
+            }
+            if seg == "#" && i != segs.len() - 1 {
+                return Err("le caractère '#' ne peut apparaître qu'à la fin du filtre".into());
+            }
+        }
+
+        Ok(Self(s))
+    }
+
+    pub fn matches(&self, topic: &TopicName) -> bool {
+        let filter_segments: Vec<&str> = self.0.split('/').collect();
+        let topic_segments: Vec<&str> = topic.as_str().split('/').collect();
+
+        let mut i = 0;
+        while i < filter_segments.len() && i < topic_segments.len() {
+            match filter_segments[i] {
+                "+" => {} // correspond à n'importe quel segment
+                "#" => return true, // correspond à tout le reste
+                seg if seg == topic_segments[i] => {} // correspond exactement
+                _ => return false, // ne correspond pas
+            }
+            i += 1;
+        }
+
+        if i == topic_segments.len() && i < filter_segments.len() {
+            return i + 1 == filter_segments.len() && filter_segments[i] == "#";
+        }
+
+        // Les deux sont épuisés en même temps
+        i == filter_segments.len() && i == topic_segments.len()
+    }
+
+    pub fn as_str(&self) -> &str { &self.0 }
+    
+    pub fn depth(&self) -> usize { self.0.split('/').count() }
+    
+    pub fn is_wildcard(&self) -> bool { self.0.contains('+') || self.0.contains('#') }
+}
+
 //------------------------//
 // CLIENT MESSAGES
 //------------------------//
@@ -93,15 +156,15 @@ pub(crate) const ALPN_PUBSUB_CLIENT: &[&[u8]] = &[b"pubsub-client/1"];
 
 pub(crate) enum ClientMessage {
     CreateTopic(u32, TopicName, bool),
-    Subscribe(u32, TopicName),
-    Unsubscribe(u32, TopicName),
+    Subscribe(u32, TopicFilter),
+    Unsubscribe(u32, TopicFilter),
     Publish(u32, bool, PublishPayload),
 }
 
 pub(crate) trait ClientMessageHandler {
     async fn on_create_topic(&mut self, topic: TopicName, reliable: bool) -> Result<(), String>;
-    async fn on_subscribe(&mut self, topic: TopicName) -> Result<(), String>;
-    async fn on_unsubscribe(&mut self, topic: TopicName) -> Result<(), String>;
+    async fn on_subscribe(&mut self, topic: TopicFilter) -> Result<(), String>;
+    async fn on_unsubscribe(&mut self, topic: TopicFilter) -> Result<(), String>;
     async fn on_publish(&mut self, topic: TopicName, message: Vec<u8>) -> Result<(), String>;
     async fn on_disconnect(&self) -> Result<(), String> {
         Ok(())
@@ -169,7 +232,7 @@ impl ClientMessage {
                 }
                 let request_id = u32::from_be_bytes(data[1..5].try_into().map_err(|_| "Invalid request_id in Subscribe message".to_string())?);
                 let topic = String::from_utf8(data[5..].to_vec()).map_err(|e| e.to_string())?;
-                Ok(ClientMessage::Subscribe(request_id, TopicName::new(topic)?))
+                Ok(ClientMessage::Subscribe(request_id, TopicFilter::new(topic)?))
             }
             CLIENT_UNSUBSCRIBE => {
                 if data.len() < 5 {
@@ -177,7 +240,7 @@ impl ClientMessage {
                 }
                 let request_id = u32::from_be_bytes(data[1..5].try_into().map_err(|_| "Invalid request_id in Unsubscribe message".to_string())?);
                 let topic = String::from_utf8(data[5..].to_vec()).map_err(|e| e.to_string())?;
-                Ok(ClientMessage::Unsubscribe(request_id, TopicName::new(topic)?))
+                Ok(ClientMessage::Unsubscribe(request_id, TopicFilter::new(topic)?))
             }
             CLIENT_PUBLISH => {
                 // [0]: tag, [1..5]: request_id, [5]: ack (0/1), [6..]: topic + \0 + data
@@ -200,8 +263,8 @@ impl ClientMessage {
     pub async fn handle_message<H: ClientMessageHandler>(&self, handler: &mut H) -> Result<(), String> {
         match self {
             ClientMessage::CreateTopic(request_id, topic, reliable) => handler.on_create_topic(topic.clone(), *reliable).await,
-            ClientMessage::Subscribe(request_id, topic) => handler.on_subscribe(topic.clone()).await,
-            ClientMessage::Unsubscribe(request_id, topic) => handler.on_unsubscribe(topic.clone()).await,
+            ClientMessage::Subscribe(request_id, topic_filter) => handler.on_subscribe(topic_filter.clone()).await,
+            ClientMessage::Unsubscribe(request_id, topic_filter) => handler.on_unsubscribe(topic_filter.clone()).await,
             ClientMessage::Publish(request_id, _, payload) => handler.on_publish(payload.topic.clone(), payload.data.clone()).await,
         }
     }
@@ -434,6 +497,65 @@ mod tests {
         assert_eq!(segs, vec!["client", "abc", "info", "hp"]);
     }
 
+    // --- TopicFilter ---
+
+    fn filter(f: &str) -> TopicFilter {
+        TopicFilter::new(f).expect("filtre valide")
+    }
+
+    #[test]
+    fn topic_filter_validation() {
+        for good in ["chat", "a/b/c", "+", "#", "meteo/#", "client/+/info/hp", "+/+/+/#"] {
+            assert!(TopicFilter::new(good).is_ok(), "devrait être valide : '{good}'");
+        }
+        for bad in [
+            "",
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "a/../b",
+            "bad\0filter",
+            "a/#/b",
+            "#/a",
+            "meteo/a#",
+            "meteo/a+/b",
+            "a/b+",
+        ] {
+            assert!(TopicFilter::new(bad).is_err(), "devrait être invalide : '{bad}'");
+        }
+    }
+
+    #[test]
+    fn topic_filter_matches() {
+        // Exact
+        assert!(filter("meteo/temp").matches(&topic("meteo/temp")));
+        assert!(!filter("meteo/temp").matches(&topic("meteo/hum")));
+        assert!(!filter("meteo/temp").matches(&topic("meteo/temp/c")));
+
+        // Wildcard + (un seul niveau)
+        assert!(filter("client/+/info/hp").matches(&topic("client/u1/info/hp")));
+        assert!(filter("client/+/info/hp").matches(&topic("client/u2/info/hp")));
+        assert!(!filter("client/+/info/hp").matches(&topic("client/u1/info/mp")));
+        assert!(!filter("client/+/info/hp").matches(&topic("client/u1/a/b/info/hp")));
+        assert!(!filter("client/+/info/hp").matches(&topic("client/info/hp")));
+
+        // Wildcard # (zéro ou plusieurs niveaux en fin)
+        assert!(filter("#").matches(&topic("a")));
+        assert!(filter("#").matches(&topic("a/b/c")));
+        assert!(filter("meteo/#").matches(&topic("meteo")));
+        assert!(filter("meteo/#").matches(&topic("meteo/temp")));
+        assert!(filter("meteo/#").matches(&topic("meteo/temp/paris")));
+        assert!(!filter("meteo/#").matches(&topic("autre/temp")));
+        assert!(!filter("a/b/#").matches(&topic("a")));
+
+        // Combinaison + et #
+        assert!(filter("client/+/info/#").matches(&topic("client/u1/info")));
+        assert!(filter("client/+/info/#").matches(&topic("client/u1/info/pos/x")));
+        assert!(!filter("client/+/info/#").matches(&topic("client/u1/chat")));
+    }
+
     // --- ClientMessage round-trips ---
 
     #[test]
@@ -457,24 +579,24 @@ mod tests {
 
     #[test]
     fn client_subscribe_and_unsubscribe_roundtrip() {
-        let sub = ClientMessage::Subscribe(7, topic("positions"));
+        let sub = ClientMessage::Subscribe(7, filter("client/+/positions"));
         assert_eq!(sub.request_id(), 7);
         assert!(sub.wants_ack());
         match ClientMessage::deserialize(&sub.serialize()).unwrap() {
-            ClientMessage::Subscribe(id, t) => {
+            ClientMessage::Subscribe(id, f) => {
                 assert_eq!(id, 7);
-                assert_eq!(t, topic("positions"));
+                assert_eq!(f, filter("client/+/positions"));
             }
             _ => panic!("variante inattendue"),
         }
 
-        let unsub = ClientMessage::Unsubscribe(8, topic("positions"));
+        let unsub = ClientMessage::Unsubscribe(8, filter("meteo/#"));
         assert_eq!(unsub.request_id(), 8);
         assert!(unsub.wants_ack());
         match ClientMessage::deserialize(&unsub.serialize()).unwrap() {
-            ClientMessage::Unsubscribe(id, t) => {
+            ClientMessage::Unsubscribe(id, f) => {
                 assert_eq!(id, 8);
-                assert_eq!(t, topic("positions"));
+                assert_eq!(f, filter("meteo/#"));
             }
             _ => panic!("variante inattendue"),
         }

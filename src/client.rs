@@ -15,7 +15,7 @@ use tracing::{error, info, info_span, Instrument};
 use url::Url;
 use uuid::Uuid;
 use crate::common;
-use crate::common::{ServerMessageHandler, TopicName};
+use crate::common::{ServerMessageHandler, TopicFilter, TopicName};
 
 #[derive(Clone)]
 pub struct Topic {
@@ -266,59 +266,59 @@ impl PSClient {
         }
     }
     
-    pub async fn publish(&self, topic: &TopicName, data: Vec<u8>, ack: bool) -> Result<()> {
+    pub async fn publish(&self, topic_name: &TopicName, data: Vec<u8>, ack: bool) -> Result<()> {
         let request_id = {
             let mut id_lock = self.request_id.lock().await;
             *id_lock += 1;
             *id_lock
         };
         let payload = common::PublishPayload {
-            topic: topic.clone(),
+            topic: topic_name.clone(),
             data,
         };
 
         self.send_message(common::ClientMessage::Publish(request_id, ack, payload)).await
     }
     
-    pub async fn publish_unreliable(&self, topic: &TopicName, data: Vec<u8>) -> Result<()> {
+    pub async fn publish_unreliable(&self, topic_name: &TopicName, data: Vec<u8>) -> Result<()> {
         let request_id = {
             let mut id_lock = self.request_id.lock().await;
             *id_lock += 1;
             *id_lock
         };
         let payload = common::PublishPayload {
-            topic: topic.clone(),
+            topic: topic_name.clone(),
             data,
         };
 
         self.send_unreliable_message(common::ClientMessage::Publish(request_id, false, payload)).await
     }
     
-    pub async fn create_topic(&self, topic: &TopicName, reliable: bool) -> Result<()> {
+    pub async fn create_topic(&self, topic_name: &TopicName, reliable: bool) -> Result<()> {
         let request_id = {
             let mut id_lock = self.request_id.lock().await;
             *id_lock += 1;
             *id_lock
         };
-        self.send_message(common::ClientMessage::CreateTopic(request_id, topic.clone(), reliable)).await
+        self.send_message(common::ClientMessage::CreateTopic(request_id, topic_name.clone(), reliable)).await
     }
     
-    pub async fn subscribe(&self, topic: &TopicName) -> Result<()> {
+    pub async fn subscribe(&self, topic_filter: &TopicFilter) -> Result<()> {
         let request_id = {
             let mut id_lock = self.request_id.lock().await;
             *id_lock += 1;
             *id_lock
         };
-        self.send_message(common::ClientMessage::Subscribe(request_id, topic.clone())).await
+        self.send_message(common::ClientMessage::Subscribe(request_id, topic_filter.clone())).await
     }
     
-    pub async fn unsubscribe(&self, topic: &TopicName) -> Result<()> {
+    pub async fn unsubscribe(&self, topic_filter: &TopicFilter) -> Result<()> {
         let request_id = {
             let mut id_lock = self.request_id.lock().await;
             *id_lock += 1;
             *id_lock
         };
-        self.send_message(common::ClientMessage::Unsubscribe(request_id, topic.clone())).await
+        self.send_message(common::ClientMessage::Unsubscribe(request_id, topic_filter.clone())).await
     }
 }
 

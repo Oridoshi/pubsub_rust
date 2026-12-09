@@ -15,7 +15,7 @@ use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Incoming, RecvStream};
 use tracing::{error, info, warn};
 use crate::common;
-use crate::common::{ClientMessageHandler, TopicName};
+use crate::common::{ClientMessageHandler, TopicFilter, TopicName};
 use tokio::sync::{mpsc};
 use uuid::Uuid;
 use crate::topic_tree::{TopicEvent, TopicTree};
@@ -457,10 +457,15 @@ impl PSServer {
     async fn outbox_worker(self, topic_name: TopicName, mut rx: mpsc::Receiver<TopicEvent>) {
         while let Some(msg) = rx.recv().await {
             let (subs, reliable) = {
-                match self.topic_tree.lock().await.get(&topic_name) {
+                let tree = self.topic_tree.lock().await;
+                let (mut subs, reliable) = match tree.get(&topic_name) {
                     Some(topic) => (topic.subscribers.clone(), topic.reliable),
                     None => return,
+                };
+                for sub in tree.get_wildcard_subscribers(&topic_name) {
+                    subs.insert(sub.info.id, sub);
                 }
+                (subs, reliable)
             };
 
             let mut is_delete = false;
@@ -654,38 +659,70 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
         self.server.create_topic(full_topic_name, reliable).await
     }
 
-    async fn on_subscribe(&mut self,topic: TopicName) -> std::result::Result<(), String> {
-        if !self.server.client_policy.can_subscribe(&self.client.info, &topic) {
-            let err_msg = format!("Client {} is not allowed to subscribe to topic {}", self.client.info.id, topic.as_str());
+    async fn on_subscribe(&mut self, topic_filter: TopicFilter) -> std::result::Result<(), String> {
+        if !self.server.client_policy.can_subscribe(&self.client.info, &topic_filter) {
+            let err_msg = format!("Client {} is not allowed to subscribe to topic {}", self.client.info.id, topic_filter.as_str());
 
             self.client.record_violation(self.server.client_quotas.max_violations, "Subscription not allowed");
 
             return Err(err_msg);
         }
 
-        match self.server.topic_tree.lock().await.subscribe(&topic, Arc::clone(&self.client)) {
-            Ok(_) => {
-                info!("Client {} subscribed to topic {}", self.client.info.id, topic.as_str());
-                Ok(())
+        if topic_filter.is_wildcard() {
+            match self.server.topic_tree.lock().await.add_wildcard_subscription(topic_filter.clone(), Arc::clone(&self.client)) {
+                Ok(_) => {
+                    info!("Client {} subscribed to wildcard topic {}", self.client.info.id, topic_filter.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Wildcard topic {} does not exist", topic_filter.as_str());
+                    Err(err_msg)
+                }
             }
-            Err(_) => {
-                let err_msg = format!("Topic {} does not exist", topic.as_str());
-                Err(err_msg)
+        } else {
+            let topic_name = TopicName::new(topic_filter.as_str().to_string())
+                .map_err(|e| format!("Invalid topic name '{}': {}", topic_filter.as_str(), e))?;
+
+            match self.server.topic_tree.lock().await.subscribe(&topic_name, Arc::clone(&self.client)) {
+                Ok(_) => {
+                    info!("Client {} subscribed to topic {}", self.client.info.id, topic_name.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Topic {} does not exist", topic_name.as_str());
+                    Err(err_msg)
+                }
             }
         }
     }
 
-    async fn on_unsubscribe(&mut self, topic: TopicName) -> std::result::Result<(), String> {
+    async fn on_unsubscribe(&mut self, topic_filter: TopicFilter) -> std::result::Result<(), String> {
 
 
-        match self.server.topic_tree.lock().await.unsubscribe(&topic, self.client.info.id) {
-            Ok(_) => {
-                info!("Client {} unsubscribed from topic {}", self.client.info.id, topic.as_str());
-                Ok(())
+        if topic_filter.is_wildcard() {
+            match self.server.topic_tree.lock().await.remove_wildcard_subscription(&topic_filter, self.client.info.id){
+                Ok(_) => {
+                    info!("Client {} unsubscribed from wildcard topic {}", self.client.info.id, topic_filter.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Wildcard topic {} does not exist", topic_filter.as_str());
+                    Err(err_msg)
+                }
             }
-            Err(_) => {
-                let err_msg = format!("Topic {} does not exist", topic.as_str());
-                Err(err_msg)
+        } else {
+            let topic_name = TopicName::new(topic_filter.as_str().to_string())
+                .map_err(|e| format!("Invalid topic name '{}': {}", topic_filter.as_str(), e))?;
+
+            match self.server.topic_tree.lock().await.unsubscribe(&topic_name, self.client.info.id) {
+                Ok(_) => {
+                    info!("Client {} unsubscribed from topic {}", self.client.info.id, topic_name.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Topic {} does not exist", topic_name.as_str());
+                    Err(err_msg)
+                }
             }
         }
     }
@@ -696,9 +733,9 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
 
         if !self.server.client_policy.can_publish(&self.client.info, &full_topic_name) {
             let err_msg = format!("Client {} is not allowed to publish to topic {}", self.client.info.id, topic_name.as_str());
-            
+
             self.client.record_violation(self.server.client_quotas.max_violations, "Publish not allowed");
-            
+
             return Err(err_msg);
         }
 
@@ -719,5 +756,53 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
         }
 
         self.server.publish(full_topic_name, message).await
+    }
+}
+
+//------------------------//
+// TESTS (PAR IA)
+//------------------------//
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_blocks_above_limit_and_resets_after_window() {
+        let mut limiter = RateLimiter::new();
+        assert!(limiter.check(3));
+        assert!(limiter.check(3));
+        assert!(limiter.check(3));
+        // 4e message dans la même seconde -> refusé
+        assert!(!limiter.check(3));
+
+        // Simule l'expiration de la fenêtre d'1 seconde
+        limiter.window_start = Instant::now() - Duration::from_secs(2);
+        assert!(limiter.check(3));
+        assert_eq!(limiter.count, 1);
+    }
+
+    #[test]
+    fn default_quotas_are_positive() {
+        assert!(DEFAULT_CLIENT_QUOTAS.max_topics > 0);
+        assert!(DEFAULT_CLIENT_QUOTAS.max_depth > 0);
+        assert!(DEFAULT_CLIENT_QUOTAS.max_message_size > 0);
+        assert!(DEFAULT_CLIENT_QUOTAS.max_message_per_sec > 0);
+        assert!(DEFAULT_CLIENT_QUOTAS.max_violations > 0);
+    }
+
+    #[test]
+    fn atomic_violation_counter_reaches_threshold() {
+        let violations = AtomicU32::new(0);
+        let max_violations = 3;
+
+        for expected in 1..=max_violations {
+            let count = violations.fetch_add(1, Ordering::Relaxed) + 1;
+            assert_eq!(count, expected);
+            if expected < max_violations {
+                assert!(count < max_violations);
+            } else {
+                assert!(count >= max_violations);
+            }
+        }
     }
 }

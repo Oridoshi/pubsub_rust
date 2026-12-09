@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+use crate::common::TopicFilter;
 use crate::TopicName;
 use crate::server::Client;
 
@@ -30,6 +31,7 @@ struct TopicNode {
 pub(crate) struct TopicTree {
     root_node: TopicNode,
     create_parent: bool,
+    wildcard_subs: HashMap<TopicFilter, HashMap<Uuid, Arc<Client>>>,
 }
 
 impl TopicTree {
@@ -44,6 +46,7 @@ impl TopicTree {
         TopicTree {
             root_node,
             create_parent: need_create_parent,
+            wildcard_subs: HashMap::new(),
         }
     }
     
@@ -54,7 +57,6 @@ impl TopicTree {
 //-----------------------------//
 //Insert/Get Section
 //-----------------------------//
-
     pub fn insert(&mut self, topic: &TopicName, reliable: bool) -> Result<Vec<(TopicName, mpsc::Receiver<TopicEvent>)>, String> {
         let segments: Vec<&str> = topic.as_str().split('/').collect();
         let mut current_node = &mut self.root_node;
@@ -169,7 +171,7 @@ impl TopicTree {
         
         current_node.topic.is_some()
     }
-    
+
     pub fn count_childrens_topics(&self, topic: &TopicName) -> usize {
         let node = self.get_node(topic);
         if let Some(node) = node {
@@ -192,7 +194,6 @@ impl TopicTree {
 //-----------------------------//
 //Closing/Delete Section
 //-----------------------------//
-
     pub fn start_closing(&mut self, path: &TopicName) -> Result<Vec<mpsc::Sender<TopicEvent>>, String> {
         let node = self.get_node_mut(path).ok_or_else(|| format!("Le topic '{}' n'existe pas", path.as_str()))?;
         let mut tx_list = Vec::new();
@@ -234,7 +235,6 @@ impl TopicTree {
 //-----------------------------//
 //Subscribe/Unsubscribe Section
 //-----------------------------//
-
     pub fn subscribe(&mut self, topic: &TopicName, client: Arc<Client>) -> Result<(), String> {
         if let Some(topic) = self.get_mut(topic) {
             if topic.closing {
@@ -272,7 +272,44 @@ impl TopicTree {
         }
 
         recursive_unsubscribe(&mut self.root_node, client_id);
+
+        self.wildcard_subs.retain(|_, subs| {
+            subs.remove(&client_id);
+            !subs.is_empty()
+        });
+
         Ok(())
+    }
+
+//-----------------------------//
+//Wildcard Subscription Section
+//-----------------------------//
+    pub fn add_wildcard_subscription(&mut self, topic_filter: TopicFilter, client: Arc<Client>) -> Result<(), String> {
+        let subs = self.wildcard_subs.entry(topic_filter).or_insert_with(HashMap::new);
+        subs.insert(client.info.id, client);
+        Ok(())
+    }
+
+    pub fn remove_wildcard_subscription(&mut self, topic_filter: &TopicFilter, client_id: Uuid) -> Result<(), String> {
+        if let Some(subs) = self.wildcard_subs.get_mut(topic_filter) {
+            subs.remove(&client_id);
+            if subs.is_empty() {
+                self.wildcard_subs.remove(topic_filter);
+            }
+            Ok(())
+        } else {
+            Err(format!("Aucune souscription pour le filtre de topic '{}'", topic_filter.as_str()))
+        }
+    }
+
+    pub fn get_wildcard_subscribers(&self, topic_name: &TopicName) -> Vec<Arc<Client>> {
+        let mut matching_clients = Vec::new();
+        for (filter, clients) in &self.wildcard_subs {
+            if filter.matches(topic_name) {
+                matching_clients.extend(clients.values().cloned());
+            }
+        }
+        matching_clients
     }
 }
 

@@ -24,5 +24,5 @@ mod access;
 
 pub use client::PSClient;
 pub use server::PSServer;
-pub use common::TopicName;
+pub use common::{TopicName, TopicFilter};
 pub use access::{ClientInfo, AccessPolicy, AllowAllPolicy, DenyAllPolicy};

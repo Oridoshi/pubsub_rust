@@ -5,11 +5,11 @@
 pub mod netem;
 
 use pubsub::client::CliOpt;
-use pubsub::common::TopicName;
-use pubsub::server::ServOpt;
-use pubsub::{PSClient, PSServer};
+use pubsub::server::{ClientQuotas, ServOpt};
+use pubsub::{AllowAllPolicy, PSClient, PSServer, TopicFilter, TopicName};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Port dédié aux benchs (différent de celui de serv-test : 4433).
@@ -52,6 +52,15 @@ pub async fn start_server() -> (SocketAddr, PathBuf) {
         connection_limit: None,
         create_parent_topic: true,
         default_client_topic_path: None,
+        client_quotas: Some(Arc::new(ClientQuotas {
+            max_topics: 1_000,
+            max_depth: 16,
+            max_message_size: 1024 * 1024,
+            max_message_per_sec: u32::MAX,
+            max_violations: u32::MAX,
+        })),
+        client_policy: Some(Arc::new(AllowAllPolicy)),
+        service_policy: Some(Arc::new(AllowAllPolicy)),
     };
     tokio::spawn(async move {
         if let Err(e) = server.start(opts).await {
@@ -91,8 +100,9 @@ pub fn full_topic(client: &PSClient, relative: &str) -> TopicName {
 pub async fn setup_topic(client: &PSClient, topic: &str, reliable: bool) {
     let rel = TopicName::new(topic).expect("topic valide");
     let full = full_topic(client, topic);
+    let filter = TopicFilter::new(full.as_str()).expect("filtre valide");
     client.create_topic(&rel, reliable).await.unwrap();
-    client.subscribe(&full).await.unwrap();
+    client.subscribe(&filter).await.unwrap();
     roundtrip(client, topic, b"warmup", reliable).await;
 }
 
