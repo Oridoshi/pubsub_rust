@@ -7,12 +7,13 @@ use std::{
 };
 use std::collections::{HashMap};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::{Context, Result, anyhow};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::pki_types::pem::PemObject;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Incoming, RecvStream};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use crate::common;
 use crate::common::{ClientMessageHandler, TopicName};
 use tokio::sync::{mpsc};
@@ -27,6 +28,7 @@ pub(crate) struct Client {
     pub connection: Connection,
     pub tx: mpsc::Sender<Vec<u8>>,   // file d'envoi (messages déjà sérialisés)
     pub limiter: std::sync::Mutex<RateLimiter>,
+    pub violations: AtomicU32,
 }
 
 impl Client {
@@ -44,6 +46,7 @@ impl Client {
             connection,
             tx,
             limiter,
+            violations: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -64,6 +67,21 @@ impl Client {
 
         Ok(full_topic_name)
     }
+
+    fn record_violation(&self, max: u32, reason: &str) {
+        let violations = self.violations.fetch_add(1, Ordering::SeqCst) + 1;
+        warn!("Client {} violation {}: {}", self.info.id, violations, reason);
+        if violations > max {
+            self.kick("Too many violations");
+        }
+    }
+
+    fn kick(&self, reason: &str) {
+        warn!("Client {} kicked: {}", self.info.id, reason);
+        let err_msg = common::ServerMessage::Error(0, reason.to_string()).serialize();
+        let _ = self.tx.try_send(err_msg);
+        self.connection.close(0u32.into(), reason.as_bytes());
+    }
 }
 
 pub struct ClientQuotas {
@@ -71,6 +89,7 @@ pub struct ClientQuotas {
     pub max_depth: usize,
     pub max_message_size: usize,
     pub max_message_per_sec: u32,
+    pub max_violations: u32,
 }
 
 pub(crate) struct RateLimiter {
@@ -149,6 +168,7 @@ const DEFAULT_CLIENT_QUOTAS: ClientQuotas = ClientQuotas {
     max_depth: 10,
     max_message_size: 1024 * 1024, // 1 MB
     max_message_per_sec: 1000,
+    max_violations: 10,
 };
 fn default_client_policy() -> Arc<dyn AccessPolicy> {
     Arc::new(AllowAllPolicy)
@@ -606,6 +626,9 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
 
         if !self.server.client_policy.can_create_topic(&self.client.info, &full_topic_name) {
             let err_msg = format!("Client {} is not allowed to create topic {}", self.client.info.id, topic_name.as_str());
+
+            self.client.record_violation(self.server.client_quotas.max_violations, "Topic creation not allowed");
+
             return Err(err_msg);
         }
 
@@ -613,12 +636,18 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
             let client_topics_count = self.server.topic_tree.lock().await.count_childrens_topics(&self.client.info.client_root_path);
             if client_topics_count >= self.server.client_quotas.max_topics {
                 let err_msg = format!("Client {} has reached the maximum number of topics ({})", self.client.info.id, self.server.client_quotas.max_topics);
+
+                self.client.record_violation(self.server.client_quotas.max_violations, "Maximum number of topics exceeded");
+
                 return Err(err_msg);
             }
         }
 
         if full_topic_name.depth() > self.server.client_quotas.max_depth {
             let err_msg = format!("Topic {} exceeds the maximum depth ({})", full_topic_name.as_str(), self.server.client_quotas.max_depth);
+
+            self.client.record_violation(self.server.client_quotas.max_violations, "Maximum topic depth exceeded");
+
             return Err(err_msg);
         }
 
@@ -628,6 +657,9 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
     async fn on_subscribe(&mut self,topic: TopicName) -> std::result::Result<(), String> {
         if !self.server.client_policy.can_subscribe(&self.client.info, &topic) {
             let err_msg = format!("Client {} is not allowed to subscribe to topic {}", self.client.info.id, topic.as_str());
+
+            self.client.record_violation(self.server.client_quotas.max_violations, "Subscription not allowed");
+
             return Err(err_msg);
         }
 
@@ -664,16 +696,25 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
 
         if !self.server.client_policy.can_publish(&self.client.info, &full_topic_name) {
             let err_msg = format!("Client {} is not allowed to publish to topic {}", self.client.info.id, topic_name.as_str());
+            
+            self.client.record_violation(self.server.client_quotas.max_violations, "Publish not allowed");
+            
             return Err(err_msg);
         }
 
         if message.len() > self.server.client_quotas.max_message_size {
             let err_msg = format!("Message size {} exceeds the maximum allowed size {}", message.len(), self.server.client_quotas.max_message_size);
+
+            self.client.record_violation(self.server.client_quotas.max_violations, "Message size exceeded");
+
             return Err(err_msg);
         }
 
         if !self.client.limiter.lock().unwrap().check(self.server.client_quotas.max_message_per_sec) {
             let err_msg = format!("Client {} exceeded the maximum message rate of {} messages per second", self.client.info.id, self.server.client_quotas.max_message_per_sec);
+
+            self.client.record_violation(self.server.client_quotas.max_violations, "Too many messages per second");
+
             return Err(err_msg);
         }
 
