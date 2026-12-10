@@ -1,7 +1,7 @@
 use std::{
-    ascii, fs, io,
+    fs,
     net::SocketAddr,
-    path::{self, Path, PathBuf},
+    path::{Path, PathBuf},
     str,
     sync::Arc,
 };
@@ -46,7 +46,7 @@ impl Client {
             connection,
             tx,
             limiter,
-            violations: std::sync::atomic::AtomicU32::new(0),
+            violations: AtomicU32::new(0),
         }
     }
 
@@ -460,14 +460,14 @@ impl PSServer {
 
     async fn can_delete(&self, topic_name: &TopicName) -> bool {
         match self.topic_tree.lock().await.get(topic_name) {
-            Some(t) => true,
+            Some(t) => !t.has_subscribers(),
             None => false,
         }
     }
 
     ///check if the topic has any subscribers, if yes do nothing, if no, delete the topic, if the topic does not exist, return an error
     pub async fn delete_topic(&self, topic_name: TopicName) -> std::result::Result<(), String> {
-        if (!self.can_delete(&topic_name).await) {
+        if !self.can_delete(&topic_name).await {
             return Err(format!("Can't delete topic {} because it does not exist", topic_name.as_str()));
         }
 
@@ -558,7 +558,7 @@ impl PSServer {
         self.clients.lock().await.contains_key(client_id)
     }
 
-    pub async fn get_client(&self, client_id: &Uuid) -> Option<Arc<Client>> {
+    pub(crate) async fn get_client(&self, client_id: &Uuid) -> Option<Arc<Client>> {
         self.clients.lock().await.get(client_id).cloned()
     }
 }

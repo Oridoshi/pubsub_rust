@@ -522,7 +522,7 @@ pub fn create_certificate(cert_path: Option<PathBuf>, key_path: Option<PathBuf>)
         return Ok((cert_path, key_path));   // déjà là, rien à faire
     }
     if cert_path.exists() || key_path.exists() {
-        anyhow::bail!("un seul des deux fichiers existe : état incohérent, supprime-les");
+        bail!("un seul des deux fichiers existe : état incohérent, supprime-les");
     }
 
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()])

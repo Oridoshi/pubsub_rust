@@ -21,6 +21,12 @@ pub(crate) struct Topic {
     pub closing: bool,
 }
 
+impl Topic {
+    pub fn has_subscribers(&self) -> bool {
+        !self.subscribers.is_empty()
+    }
+}
+
 #[derive(Clone)]
 struct TopicNode {
     topic: Option<Topic>,

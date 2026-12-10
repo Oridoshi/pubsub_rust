@@ -1,8 +1,7 @@
 use std::{
-    ascii, fs, io,
+    fs, io,
     net::SocketAddr,
-    path::{self, Path, PathBuf},
-    str,
+    path::{PathBuf},
     sync::Arc,
 };
 use std::collections::{HashMap, VecDeque};
@@ -10,8 +9,8 @@ use std::net::ToSocketAddrs;
 use anyhow::{Result, anyhow, bail};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{Connection, Endpoint, Incoming, RecvStream};
-use tracing::{error, info, info_span, Instrument};
+use quinn::{Connection, RecvStream};
+use tracing::{error, info};
 use url::Url;
 use uuid::Uuid;
 use crate::common;
@@ -25,7 +24,6 @@ pub struct Topic {
 
 struct Server {
     connection: Connection,
-    endpoint: Endpoint,
     send: tokio::sync::Mutex<quinn::SendStream>,
 }
 
@@ -148,7 +146,7 @@ impl PSClient {
 
         info!("Connected to {} at {}", cert_name, remote);
 
-        let (mut send, mut recv) = conn
+        let (send, mut recv) = conn
             .accept_bi()
             .await
             .map_err(|e| anyhow!("Failed to accept stream: {}", e))?;
@@ -168,7 +166,6 @@ impl PSClient {
         //store the server connection and endpoint in the PSClient struct
         let server = Arc::new(Server {
             connection: conn.clone(),
-            endpoint,
             send: tokio::sync::Mutex::new(send),
         });
         self.server = Some(Arc::clone(&server));
