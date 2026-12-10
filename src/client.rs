@@ -8,7 +8,7 @@ use std::{
 use std::collections::{HashMap, VecDeque};
 use std::net::ToSocketAddrs;
 use anyhow::{Result, anyhow, bail};
-use rustls::pki_types::{CertificateDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{Connection, Endpoint, Incoming, RecvStream};
 use tracing::{error, info, info_span, Instrument};
@@ -42,6 +42,10 @@ pub struct CliOpt {
 
     /// Adresse UDP locale sur laquelle lier le client (ex. `"[::]:0"` ou `"127.0.0.1:0"`).
     pub bind: SocketAddr,
+
+    /// Chemin vers le certificat du client à utiliser pour l'authentification (format DER). Si `None`, le client ne présente pas de certificat.
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
 }
 
 type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
@@ -121,9 +125,15 @@ impl PSClient {
         }
 
         //create the client configuration
-        let mut client_crypto = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+        let mut client_crypto = match (&options.client_cert, &options.client_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let cert_chain = vec![CertificateDer::from(fs::read(cert_path)?)];
+                let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(fs::read(key_path)?));
+                builder.with_client_auth_cert(cert_chain, key)?
+            }
+            _ => builder.with_no_client_auth(),
+        };
         client_crypto.alpn_protocols = common::ALPN_PUBSUB_CLIENT.iter().map(|&x| x.into()).collect();
 
         let client_config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
@@ -147,14 +157,13 @@ impl PSClient {
         let Some(data) = common::read_message(&mut recv).await? else {
             bail!("Connexion fermée avant réception du Welcome");
         };
-        let common::ServerMessage::Welcome(id, topic_name) =
+        let common::ServerMessage::Welcome(id) =
             common::ServerMessage::deserialize(&data).map_err(|e| anyhow!(e))?
         else {
             bail!("Premier message attendu : Welcome");
         };
         self.id = Some(id);
-        self.topic_name = Some(topic_name.clone());
-        info!("Received Welcome message with id: {}, my topic_name: {}", id, topic_name.as_str());
+        info!("Received Welcome message with id: {}", id);
 
         //store the server connection and endpoint in the PSClient struct
         let server = Arc::new(Server {

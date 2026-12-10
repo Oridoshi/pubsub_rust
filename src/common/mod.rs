@@ -1,6 +1,9 @@
-use anyhow::bail;
+use std::fs;
+use std::path::PathBuf;
+use anyhow::{bail, Context};
 use quinn::{Connection, RecvStream};
 use bytes::Bytes;
+use rustls::pki_types::PrivatePkcs8KeyDer;
 use tracing::error;
 use uuid::Uuid;
 //------------------------//
@@ -152,13 +155,15 @@ impl TopicFilter {
 //------------------------//
 
 // version du protocole pub/sub, utilisée dans l'ALPN, utiliser seulement de chiffres entiers pas de 1.X.X
-pub(crate) const ALPN_PUBSUB_CLIENT: &[&[u8]] = &[b"pubsub-client/1"];
+pub(crate) const ALPN_PUBSUB_CLIENT: &[&[u8]] = &[b"pubsub/1"];
 
 pub(crate) enum ClientMessage {
     CreateTopic(u32, TopicName, bool),
     Subscribe(u32, TopicFilter),
     Unsubscribe(u32, TopicFilter),
     Publish(u32, bool, PublishPayload),
+    SubscribeClient(u32, Uuid, TopicFilter),
+    UnsubscribeClient(u32, Uuid, TopicFilter),
 }
 
 pub(crate) trait ClientMessageHandler {
@@ -166,6 +171,8 @@ pub(crate) trait ClientMessageHandler {
     async fn on_subscribe(&mut self, topic: TopicFilter) -> Result<(), String>;
     async fn on_unsubscribe(&mut self, topic: TopicFilter) -> Result<(), String>;
     async fn on_publish(&mut self, topic: TopicName, message: Vec<u8>) -> Result<(), String>;
+    async fn on_subscribe_client(&mut self, client_id: Uuid, topic: TopicFilter) -> Result<(), String>;
+    async fn on_unsubscribe_client(&mut self, client_id: Uuid, topic: TopicFilter) -> Result<(), String>;
     async fn on_disconnect(&self) -> Result<(), String> {
         Ok(())
     }
@@ -175,27 +182,29 @@ const CLIENT_CREATE_TOPIC: u8 = 0;
 const CLIENT_SUBSCRIBE: u8 = 1;
 const CLIENT_UNSUBSCRIBE: u8 = 2;
 const CLIENT_PUBLISH: u8 = 3;
+const SUBSCRIBE_CLIENT: u8 = 4;
+const UNSUBSCRIBE_CLIENT: u8 = 5;
 
 impl ClientMessage {
     pub fn serialize(&self) -> Vec<u8> {
         match self {
-            ClientMessage::CreateTopic(request_id, topic, reliable) => {
+            ClientMessage::CreateTopic(request_id, topic_name, reliable) => {
                 let mut data = vec![CLIENT_CREATE_TOPIC];
                 data.extend_from_slice(&request_id.to_be_bytes());
-                data.extend_from_slice(topic.as_str().as_bytes());
+                data.extend_from_slice(topic_name.as_str().as_bytes());
                 data.push(if *reliable { 1 } else { 0 }); // 1 for reliable, 0 for unreliable
                 data
             }
-            ClientMessage::Subscribe(request_id, topic) => {
+            ClientMessage::Subscribe(request_id, topic_filter) => {
                 let mut data = vec![CLIENT_SUBSCRIBE];
                 data.extend_from_slice(&request_id.to_be_bytes());
-                data.extend_from_slice(topic.as_str().as_bytes());
+                data.extend_from_slice(topic_filter.as_str().as_bytes());
                 data
             }
-            ClientMessage::Unsubscribe(request_id, topic) => {
+            ClientMessage::Unsubscribe(request_id, topic_filter) => {
                 let mut data = vec![CLIENT_UNSUBSCRIBE];
                 data.extend_from_slice(&request_id.to_be_bytes());
-                data.extend_from_slice(topic.as_str().as_bytes());
+                data.extend_from_slice(topic_filter.as_str().as_bytes());
                 data
             }
             ClientMessage::Publish(request_id, ack, payload) => {
@@ -203,6 +212,20 @@ impl ClientMessage {
                 data.extend_from_slice(&request_id.to_be_bytes());
                 data.push(if *ack { 1 } else { 0 }); // 1 = ack demandé, 0 = pas d'ack
                 payload.serialize_into(&mut data);
+                data
+            }
+            ClientMessage::SubscribeClient(request_id, client_id, topic_filter) => {
+                let mut data = vec![SUBSCRIBE_CLIENT];
+                data.extend_from_slice(&request_id.to_be_bytes());
+                data.extend_from_slice(client_id.as_bytes());
+                data.extend_from_slice(topic_filter.as_str().as_bytes());
+                data
+            }
+            ClientMessage::UnsubscribeClient(request_id, client_id, topic_filter) => {
+                let mut data = vec![UNSUBSCRIBE_CLIENT];
+                data.extend_from_slice(&request_id.to_be_bytes());
+                data.extend_from_slice(client_id.as_bytes());
+                data.extend_from_slice(topic_filter.as_str().as_bytes());
                 data
             }
         }
@@ -256,6 +279,24 @@ impl ClientMessage {
                 let payload = PublishPayload::deserialize(&data[6..])?;
                 Ok(ClientMessage::Publish(request_id, ack, payload))
             }
+            SUBSCRIBE_CLIENT => {
+                if data.len() < 21 {
+                    return Err("Invalid SubscribeClient message".to_string());
+                }
+                let request_id = u32::from_be_bytes(data[1..5].try_into().map_err(|_| "Invalid request_id in SubscribeClient message".to_string())?);
+                let client_id = Uuid::from_slice(&data[5..21]).map_err(|e| e.to_string())?;
+                let topic = String::from_utf8(data[21..].to_vec()).map_err(|e| e.to_string())?;
+                Ok(ClientMessage::SubscribeClient(request_id, client_id, TopicFilter::new(topic)?))
+            }
+            UNSUBSCRIBE_CLIENT => {
+                if data.len() < 21 {
+                    return Err("Invalid UnsubscribeClient message".to_string());
+                }
+                let request_id = u32::from_be_bytes(data[1..5].try_into().map_err(|_| "Invalid request_id in UnsubscribeClient message".to_string())?);
+                let client_id = Uuid::from_slice(&data[5..21]).map_err(|e| e.to_string())?;
+                let topic = String::from_utf8(data[21..].to_vec()).map_err(|e| e.to_string())?;
+                Ok(ClientMessage::UnsubscribeClient(request_id, client_id, TopicFilter::new(topic)?))
+            }
             _ => Err("Unknown message type".to_string()),
         }
     }
@@ -266,6 +307,8 @@ impl ClientMessage {
             ClientMessage::Subscribe(request_id, topic_filter) => handler.on_subscribe(topic_filter.clone()).await,
             ClientMessage::Unsubscribe(request_id, topic_filter) => handler.on_unsubscribe(topic_filter.clone()).await,
             ClientMessage::Publish(request_id, _, payload) => handler.on_publish(payload.topic.clone(), payload.data.clone()).await,
+            ClientMessage::SubscribeClient(request_id, client_id, topic_filter) => handler.on_subscribe_client(*client_id, topic_filter.clone()).await,
+            ClientMessage::UnsubscribeClient(request_id, client_id, topic_filter) => handler.on_unsubscribe_client(*client_id, topic_filter.clone()).await,
         }
     }
 
@@ -275,6 +318,8 @@ impl ClientMessage {
             | ClientMessage::Subscribe(id, ..)
             | ClientMessage::Unsubscribe(id, ..)
             | ClientMessage::Publish(id, ..) => *id,
+            ClientMessage::SubscribeClient(id, ..)
+            | ClientMessage::UnsubscribeClient(id, ..) => *id,
         }
     }
 
@@ -292,7 +337,7 @@ impl ClientMessage {
 //------------------------//
 
 pub(crate) enum ServerMessage {
-    Welcome(Uuid, TopicName),
+    Welcome(Uuid),
     Ack(u32),
     Error(u32, String),
     Publish(PublishPayload),
@@ -315,10 +360,9 @@ const SERVER_TOPIC_DELETE: u8 = 4;
 impl ServerMessage {
     pub fn serialize(&self) -> Vec<u8> {
         match self {
-            ServerMessage::Welcome(id, topic_name) => {
+            ServerMessage::Welcome(id) => {
                 let mut data = vec![SERVER_WELCOME];
                 data.extend_from_slice(id.as_bytes());
-                data.extend_from_slice(topic_name.as_str().as_bytes());
                 data
             }
             ServerMessage::Ack(request_id) => {
@@ -357,9 +401,7 @@ impl ServerMessage {
                     return Err("Invalid Welcome message".to_string());
                 }
                 let id = Uuid::from_slice(&data[1..17]).map_err(|e| e.to_string())?;
-                let topic = String::from_utf8(data[17..].to_vec()).map_err(|e| e.to_string())?;
-                let topic_name = TopicName::new(topic).map_err(|e| format!("Invalid topic name in Welcome message: {}", e))?;
-                Ok(ServerMessage::Welcome(id, topic_name))
+                Ok(ServerMessage::Welcome(id))
             }
             SERVER_ACK => {
                 if data.len() < 5 {
@@ -388,7 +430,7 @@ impl ServerMessage {
 
     pub async fn handle_message<H: ServerMessageHandler>(&self, handler: &H)-> Result<(), String> {
         match self {
-            ServerMessage::Welcome(id, topic_name) => {
+            ServerMessage::Welcome(id) => {
                 error!("Received unexpected Welcome message with id {}", id);
                 Err("Unexpected Welcome message".to_string())
             },
@@ -436,6 +478,69 @@ pub(crate) fn send_unreliable_message(connection: &Connection, data: Vec<u8>) ->
     Ok(())
 }
 
+/// Crée un certificat auto-signé et sa clé privée.
+///
+/// Si aucun chemin n'est fourni, les fichiers sont écrits dans le dossier
+/// de données de l'application (sous-dossier `tls`).
+///
+/// # Arguments
+///
+/// * `cert_path` - chemin du certificat, ou `None` pour le chemin par défaut
+/// * `key_path` - chemin de la clé privée, ou `None` pour le chemin par défaut
+///
+/// # Returns
+///
+/// Les chemins `(certificat, clé)` des fichiers utilisés.
+///
+/// # Errors
+///
+/// Renvoie une erreur si un seul des deux fichiers existe, ou si
+/// l'écriture sur le disque échoue.
+///
+/// # Examples
+///
+/// ```no_run
+/// let (cert_path, key_path) = PSServer::create_certificate(None, None)?;
+/// ```
+pub fn create_certificate(cert_path: Option<PathBuf>, key_path: Option<PathBuf>) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let default_dir = || -> anyhow::Result<PathBuf> {
+        let dirs = directories_next::ProjectDirs::from("org", "orga", "pubsub")
+            .context("impossible de déterminer le dossier de données")?;
+        Ok(dirs.data_local_dir().join("tls"))
+    };
+
+    let cert_path = match cert_path {
+        Some(p) => p,
+        None => default_dir()?.join("cert.der"),
+    };
+    let key_path = match key_path {
+        Some(p) => p,
+        None => default_dir()?.join("key.der"),
+    };
+
+    if cert_path.exists() && key_path.exists() {
+        return Ok((cert_path, key_path));   // déjà là, rien à faire
+    }
+    if cert_path.exists() || key_path.exists() {
+        anyhow::bail!("un seul des deux fichiers existe : état incohérent, supprime-les");
+    }
+
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()])
+        .context("échec de la génération du certificat")?;
+    let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
+
+    if let Some(parent) = cert_path.parent() {
+        fs::create_dir_all(parent).context("failed to create certificate directory")?;
+    }
+    fs::write(&cert_path, generated.cert.der()).context("failed to write certificate")?;
+
+    if let Some(parent) = key_path.parent() {
+        fs::create_dir_all(parent).context("failed to create key directory")?;
+    }
+    fs::write(&key_path, key.secret_pkcs8_der()).context("failed to write private key")?;
+
+    Ok((cert_path, key_path))
+}
 
 //------------------------//
 // TESTS (PAR IA)
@@ -600,6 +705,31 @@ mod tests {
             }
             _ => panic!("variante inattendue"),
         }
+
+        let target = Uuid::new_v4();
+        let sub_cli = ClientMessage::SubscribeClient(9, target, filter("world/+/pos"));
+        assert_eq!(sub_cli.request_id(), 9);
+        assert!(sub_cli.wants_ack());
+        match ClientMessage::deserialize(&sub_cli.serialize()).unwrap() {
+            ClientMessage::SubscribeClient(id, cid, f) => {
+                assert_eq!(id, 9);
+                assert_eq!(cid, target);
+                assert_eq!(f, filter("world/+/pos"));
+            }
+            _ => panic!("variante inattendue"),
+        }
+
+        let unsub_cli = ClientMessage::UnsubscribeClient(10, target, filter("world/#"));
+        assert_eq!(unsub_cli.request_id(), 10);
+        assert!(unsub_cli.wants_ack());
+        match ClientMessage::deserialize(&unsub_cli.serialize()).unwrap() {
+            ClientMessage::UnsubscribeClient(id, cid, f) => {
+                assert_eq!(id, 10);
+                assert_eq!(cid, target);
+                assert_eq!(f, filter("world/#"));
+            }
+            _ => panic!("variante inattendue"),
+        }
     }
 
     #[test]
@@ -662,13 +792,9 @@ mod tests {
     #[test]
     fn server_welcome_roundtrip() {
         let id = Uuid::new_v4();
-        let root = topic(&format!("client/{id}"));
-        let msg = ServerMessage::Welcome(id, root.clone());
+        let msg = ServerMessage::Welcome(id);
         match ServerMessage::deserialize(&msg.serialize()).unwrap() {
-            ServerMessage::Welcome(decoded_id, decoded_topic) => {
-                assert_eq!(decoded_id, id);
-                assert_eq!(decoded_topic, root);
-            }
+            ServerMessage::Welcome(decoded_id) => assert_eq!(decoded_id, id),
             _ => panic!("variante inattendue"),
         }
     }
@@ -724,14 +850,10 @@ mod tests {
         assert!(ServerMessage::deserialize(&[]).is_err());
         assert!(ServerMessage::deserialize(&[255, 0, 0, 0, 1]).is_err());
 
-        // Welcome tronqué (16 octets) ou sans topic (17 octets)
+        // Welcome tronqué (16 octets au lieu de 17)
         let mut short_welcome = vec![SERVER_WELCOME];
         short_welcome.extend_from_slice(&[0u8; 15]);
         assert!(ServerMessage::deserialize(&short_welcome).is_err());
-
-        let mut no_topic_welcome = vec![SERVER_WELCOME];
-        no_topic_welcome.extend_from_slice(&[0u8; 16]);
-        assert!(ServerMessage::deserialize(&no_topic_welcome).is_err());
 
         // Ack / Error tronqués
         assert!(ServerMessage::deserialize(&[SERVER_ACK, 0, 0, 0]).is_err());

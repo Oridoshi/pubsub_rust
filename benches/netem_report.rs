@@ -148,10 +148,10 @@ async fn run_profile(
     let dgr_name = format!("{name}_dgr");
     let rel = TopicName::new(&rel_name).expect("topic valide");
     let dgr = TopicName::new(&dgr_name).expect("topic valide");
-    let rel_full = harness::full_topic(&clients[0], &rel_name);
-    let dgr_full = harness::full_topic(&clients[0], &dgr_name);
-    let rel_filter = TopicFilter::new(rel_full.as_str()).expect("filtre valide");
-    let dgr_filter = TopicFilter::new(dgr_full.as_str()).expect("filtre valide");
+    let rel_full = rel.clone();
+    let dgr_full = dgr.clone();
+    let rel_filter = TopicFilter::new(&rel_name).expect("filtre valide");
+    let dgr_filter = TopicFilter::new(&dgr_name).expect("filtre valide");
     let mut seq = 0u64;
 
     // --- 2) Création des topics dans le sous-arbre du client 0, puis confirmation avant les Subscribe ---

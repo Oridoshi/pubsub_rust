@@ -40,7 +40,7 @@ pub async fn start_server() -> (SocketAddr, PathBuf) {
     // explicitement, comme dans serv-test. L'erreur "déjà installé" est ignorée.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let (cert, key) = PSServer::create_certificate(None, None).expect("certificat");
+    let (cert, key) = pubsub::common::create_certificate(None, None).expect("certificat");
 
     let mut server = PSServer::new();
     let opts = ServOpt {
@@ -51,16 +51,14 @@ pub async fn start_server() -> (SocketAddr, PathBuf) {
         block: None,
         connection_limit: None,
         create_parent_topic: true,
-        default_client_topic_path: None,
+        trusted_client_certs: vec![],
         client_quotas: Some(Arc::new(ClientQuotas {
-            max_topics: 1_000,
             max_depth: 16,
             max_message_size: 1024 * 1024,
             max_message_per_sec: u32::MAX,
             max_violations: u32::MAX,
         })),
-        client_policy: Some(Arc::new(AllowAllPolicy)),
-        service_policy: Some(Arc::new(AllowAllPolicy)),
+        policy: Some(Arc::new(AllowAllPolicy)),
     };
     tokio::spawn(async move {
         if let Err(e) = server.start(opts).await {
@@ -81,27 +79,19 @@ pub async fn connect_client(addr: SocketAddr, cert: PathBuf) -> PSClient {
             server_name: Some("localhost".into()), // le certificat auto-signé est émis pour "localhost"
             cert: Some(cert),
             bind: ([127, 0, 0, 1], 0).into(),
+            client_cert: None,
+            client_key: None,
         })
         .await
         .expect("connexion au serveur");
     client
 }
 
-/// Construit le chemin complet `<root_topic>/<relative>` pour un client connecté.
-pub fn full_topic(client: &PSClient, relative: &str) -> TopicName {
-    let root = client
-        .topic_name
-        .as_ref()
-        .expect("client non connecté (pas de topic_name)");
-    TopicName::new(format!("{}/{}", root.as_str(), relative)).expect("topic complet valide")
-}
-
-/// Crée un topic dans le sous-arbre du client, s'y abonne, et vérifie l'aller-retour.
+/// Crée un topic, s'y abonne, et vérifie l'aller-retour.
 pub async fn setup_topic(client: &PSClient, topic: &str, reliable: bool) {
-    let rel = TopicName::new(topic).expect("topic valide");
-    let full = full_topic(client, topic);
-    let filter = TopicFilter::new(full.as_str()).expect("filtre valide");
-    client.create_topic(&rel, reliable).await.unwrap();
+    let t = TopicName::new(topic).expect("topic valide");
+    let filter = TopicFilter::new(topic).expect("filtre valide");
+    client.create_topic(&t, reliable).await.unwrap();
     client.subscribe(&filter).await.unwrap();
     roundtrip(client, topic, b"warmup", reliable).await;
 }
@@ -112,14 +102,14 @@ pub fn payload(size: usize) -> Vec<u8> {
 }
 
 pub async fn publish(client: &PSClient, topic: &str, payload: &[u8]) {
-    let rel = TopicName::new(topic).expect("topic valide");
-    client.publish(&rel, payload.to_vec(), false).await.expect("publish");
+    let t = TopicName::new(topic).expect("topic valide");
+    client.publish(&t, payload.to_vec(), false).await.expect("publish");
 }
 
 pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) {
-    let rel = TopicName::new(topic).expect("topic valide");
+    let t = TopicName::new(topic).expect("topic valide");
     client
-        .publish_unreliable(&rel, payload.to_vec())
+        .publish_unreliable(&t, payload.to_vec())
         .await
         .expect("publish_unreliable");
 }
@@ -128,17 +118,17 @@ pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) 
 /// Attente active avec `yield_now` : on ne veut pas ajouter la granularité
 /// d'un `sleep` (~1 ms sous Windows) à des latences de l'ordre de 100 µs.
 pub async fn wait_one(client: &PSClient, topic: &str) -> Vec<u8> {
-    let full = full_topic(client, topic);
+    let t = TopicName::new(topic).expect("topic valide");
     let wait = async {
         loop {
-            if let Some(msg) = client.try_recv(&full).await {
+            if let Some(msg) = client.try_recv(&t).await {
                 return msg;
             }
             tokio::task::yield_now().await;
         }
     };
     tokio::time::timeout(TIMEOUT, wait).await.unwrap_or_else(|_| {
-        panic!("aucun message reçu sur '{}' après {TIMEOUT:?} (perdu ou jeté par le serveur ?)", full.as_str())
+        panic!("aucun message reçu sur '{topic}' après {TIMEOUT:?} (perdu ou jeté par le serveur ?)")
     })
 }
 

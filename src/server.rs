@@ -5,7 +5,7 @@ use std::{
     str,
     sync::Arc,
 };
-use std::collections::{HashMap};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, Ordering};
 use anyhow::{Context, Result, anyhow};
@@ -19,7 +19,7 @@ use crate::common::{ClientMessageHandler, TopicFilter, TopicName};
 use tokio::sync::{mpsc};
 use uuid::Uuid;
 use crate::topic_tree::{TopicEvent, TopicTree};
-use crate::access::{ClientInfo, AccessPolicy, AllowAllPolicy};
+use crate::access::{ClientInfo, AccessPolicy, AllowAllPolicy, PinnedServiceCertVerifier};
 
 type Clients = Arc<tokio::sync::Mutex<HashMap<Uuid, Arc<Client>>>>;
 
@@ -32,13 +32,13 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    fn new(id: Uuid, client_root_path: TopicName, connection: Connection, send: quinn::SendStream) -> Self {
+    fn new(id: Uuid, connection: Connection, send: quinn::SendStream, trusted: bool) -> Self {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
         tokio::spawn(Self::writer_task(send, rx));
         let info = ClientInfo {
             id,
-            client_root_path: client_root_path.clone(),
             remote_addr: connection.remote_address(),
+            trusted
         };
         let limiter = std::sync::Mutex::new(RateLimiter::new());
         Client {
@@ -61,13 +61,6 @@ impl Client {
         let _ = send.finish();
     }
 
-    fn get_full_topic_name(&self, topic_name: &TopicName) -> Result<TopicName, String> {
-        let full_topic_name = TopicName::new(format!("{}/{}", self.info.client_root_path.as_str(), topic_name.as_str()))
-            .map_err(|e| format!("Nom de topic invalide '{}': {}", topic_name.as_str(), e))?;
-
-        Ok(full_topic_name)
-    }
-
     fn record_violation(&self, max: u32, reason: &str) {
         let violations = self.violations.fetch_add(1, Ordering::SeqCst) + 1;
         warn!("Client {} violation {}: {}", self.info.id, violations, reason);
@@ -85,7 +78,6 @@ impl Client {
 }
 
 pub struct ClientQuotas {
-    pub max_topics: usize,
     pub max_depth: usize,
     pub max_message_size: usize,
     pub max_message_per_sec: u32,
@@ -131,14 +123,12 @@ pub struct ServOpt {
     pub connection_limit: Option<usize>,
     /// Si `true`, la création d'un topic parent est autorisée si le topic demandé n'existe pas.
     pub create_parent_topic: bool,
-    /// Chemin par défaut pour les topics clients (ex. `"client"`). Les clients peuvent s'y abonner.
-    pub default_client_topic_path: Option<TopicName>,
+
+    pub trusted_client_certs: Vec<PathBuf>,
 
     pub client_quotas: Option<Arc<ClientQuotas>>,
-    /// Politique d'accès pour les clients (implémentation de [`AccessPolicy`]). Défaut : [`AllowAllPolicy`].
-    pub client_policy: Option<Arc<dyn AccessPolicy>>,
-    /// Politique d'accès pour les services (implémentation de [`AccessPolicy`]). Défaut : [`AllowAllPolicy`].
-    pub service_policy: Option<Arc<dyn AccessPolicy>>,
+    /// Politique d'accès unique (implémentation de [`AccessPolicy`], vérifie `client.trusted` si besoin). Défaut : [`AllowAllPolicy`].
+    pub policy: Option<Arc<dyn AccessPolicy>>,
 }
 
 /// Serveur pub/sub QUIC gérant les connexions clients, les topics et la diffusion des messages.
@@ -158,13 +148,11 @@ pub struct PSServer {
     default_client_topic_path: TopicName,
     clients: Clients,
     client_quotas: Arc<ClientQuotas>,
-    client_policy: Arc<dyn AccessPolicy>,
-    service_policy: Arc<dyn AccessPolicy>,
+    policy: Arc<dyn AccessPolicy>,
 }
 
 const DEFAULT_CLIENT_TOPIC_PATH: &str = "client";
 const DEFAULT_CLIENT_QUOTAS: ClientQuotas = ClientQuotas {
-    max_topics: 100,
     max_depth: 10,
     max_message_size: 1024 * 1024, // 1 MB
     max_message_per_sec: 1000,
@@ -182,8 +170,7 @@ impl PSServer {
             default_client_topic_path: TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap(), // default topic path for clients to subscribe to, can be changed later
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             client_quotas: Arc::new(DEFAULT_CLIENT_QUOTAS),
-            client_policy: default_client_policy(),
-            service_policy: Arc::new(AllowAllPolicy),
+            policy: default_client_policy(),
         }
     }
 
@@ -191,12 +178,20 @@ impl PSServer {
         //type cryptographique par défaut pour rustls
         let _ = rustls::crypto::ring::default_provider().install_default();
 
+        let allowed_certs = options.trusted_client_certs.iter().map(|path| {
+            let cert_bytes = fs::read(path).context("failed to read trusted client certificate file")?;
+            Ok(cert_bytes)
+        }).collect::<Result<HashSet<Vec<u8>>>>()?;
+
         let (cert, key) = Self::get_key_and_cert(&options.cert, &options.key)?;
 
-        let mut server_crypto = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert, key)
-            .context("failed to create server config")?;
+        let builder = rustls::ServerConfig::builder();
+        let mut server_crypto = if allowed_certs.is_empty() {
+            builder.with_no_client_auth().with_single_cert(cert, key)?
+        } else {
+            let verifier = Arc::new(PinnedServiceCertVerifier::new(allowed_certs));
+            builder.with_client_cert_verifier(verifier).with_single_cert(cert, key)?
+        };
         server_crypto.alpn_protocols = common::ALPN_PUBSUB_CLIENT.iter().map(|&x| x.into()).collect();
 
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
@@ -212,16 +207,14 @@ impl PSServer {
             .context("failed to create server endpoint")?;
         info!("listening on {}", endpoint.local_addr()?);
 
-        //default client topic path and setting
+        //topic setting
         self.topic_tree.lock().await.set_create_parent(options.create_parent_topic);
-        self.default_client_topic_path = options.default_client_topic_path.unwrap_or_else(|| TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap());
         let _ = self.create_topic(self.default_client_topic_path.clone(), true).await;
 
         self.client_quotas = options.client_quotas.unwrap_or_else(|| Arc::new(DEFAULT_CLIENT_QUOTAS));
 
         //policy
-        self.client_policy = options.client_policy.unwrap_or_else(|| default_client_policy());
-        self.service_policy = options.service_policy.unwrap_or_else(|| Arc::new(AllowAllPolicy));
+        self.policy = options.policy.unwrap_or_else(|| default_client_policy());
 
         while let Some(conn) = endpoint.accept().await {
             if options
@@ -279,84 +272,29 @@ impl PSServer {
 
         Ok((cert, key))
     }
-
-    /// Crée un certificat auto-signé et sa clé privée.
-    ///
-    /// Si aucun chemin n'est fourni, les fichiers sont écrits dans le dossier
-    /// de données de l'application (sous-dossier `tls`).
-    ///
-    /// # Arguments
-    ///
-    /// * `cert_path` - chemin du certificat, ou `None` pour le chemin par défaut
-    /// * `key_path` - chemin de la clé privée, ou `None` pour le chemin par défaut
-    ///
-    /// # Returns
-    ///
-    /// Les chemins `(certificat, clé)` des fichiers utilisés.
-    ///
-    /// # Errors
-    ///
-    /// Renvoie une erreur si un seul des deux fichiers existe, ou si
-    /// l'écriture sur le disque échoue.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// let (cert_path, key_path) = PSServer::create_certificate(None, None)?;
-    /// ```
-    pub fn create_certificate(cert_path: Option<PathBuf>, key_path: Option<PathBuf>) -> Result<(PathBuf,PathBuf)> {
-        let default_dir = || -> Result<PathBuf> {
-            let dirs = directories_next::ProjectDirs::from("org", "orga", "pubsub")
-                .context("impossible de déterminer le dossier de données")?;
-            Ok(dirs.data_local_dir().join("tls"))
-        };
-
-        let cert_path = match cert_path {
-            Some(p) => p,
-            None => default_dir()?.join("cert.der"),
-        };
-        let key_path = match key_path {
-            Some(p) => p,
-            None => default_dir()?.join("key.der"),
-        };
-
-        if cert_path.exists() && key_path.exists() {
-            return Ok((cert_path, key_path));   // déjà là, rien à faire
-        }
-        if cert_path.exists() || key_path.exists() {
-            anyhow::bail!("un seul des deux fichiers existe : état incohérent, supprime-les");
-        }
-
-        let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()])
-            .context("échec de la génération du certificat")?;
-        let key = PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der());
-
-        if let Some(parent) = cert_path.parent() {
-            fs::create_dir_all(parent).context("failed to create certificate directory")?;
-        }
-        fs::write(&cert_path, generated.cert.der()).context("failed to write certificate")?;
-
-        if let Some(parent) = key_path.parent() {
-            fs::create_dir_all(parent).context("failed to create key directory")?;
-        }
-        fs::write(&key_path, key.secret_pkcs8_der()).context("failed to write private key")?;
-
-        Ok((cert_path, key_path))
-    }
     async fn handle_connection(&mut self, incoming: Incoming) -> Result<()> {
         let connection = incoming.await?;
         let id = Uuid::new_v4();
-        let client_root_topic = TopicName::new(format!("{}/{}", self.default_client_topic_path.as_str(), id)).map_err(|e| anyhow!("failed to create client root topic name: {}", e))?;
         info!("accepted connection from {} with id {}", connection.remote_address(), id);
 
         let (mut send, mut recv) = connection.open_bi().await?;
 
         // on envoie un message de bienvenue au client avec son ID
-        let welcome = common::ServerMessage::Welcome(id, client_root_topic.clone()).serialize();
+        let welcome = common::ServerMessage::Welcome(id).serialize();
         common::send_message(&mut send, &welcome).await?;
-        self.create_topic(client_root_topic.clone(), true).await.map_err(|e| anyhow!("failed to create client root topic: {}", e))?;
 
-        let client = Arc::new(Client::new(id, client_root_topic, connection.clone(), send));
+        let is_trusted = connection
+            .peer_identity()
+            .and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok())
+            .is_some_and(|certs| !certs.is_empty());
+
+        if is_trusted {
+            info!("Client {} is trusted (presented a valid certificate)", id);
+        } else {
+            info!("Client {} is not trusted (no valid certificate presented)", id);
+        }
+
+        let client = Arc::new(Client::new(id, connection.clone(), send, is_trusted));
         self.clients.lock().await.insert(id, Arc::clone(&client));
 
         let mut dgram_handler = ClientMessageHandlerImpl {
@@ -383,8 +321,6 @@ impl PSServer {
                 Ok(_) => info!("client {} unsubscribed from all topics", id),
                 Err(e) => error!("failed to unsubscribe client {} from all topics: {}", id, e),
             }
-
-            let _ = self.delete_topic(client.info.client_root_path.clone()).await;
         }   // verrou relâché ici
 
 
@@ -617,6 +553,14 @@ impl PSServer {
             }
         }
     }
+
+    pub async fn is_client_exist(&self, client_id: &Uuid) -> bool {
+        self.clients.lock().await.contains_key(client_id)
+    }
+
+    pub async fn get_client(&self, client_id: &Uuid) -> Option<Arc<Client>> {
+        self.clients.lock().await.get(client_id).cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -627,9 +571,7 @@ struct ClientMessageHandlerImpl {
 
 impl ClientMessageHandler for ClientMessageHandlerImpl {
     async fn on_create_topic(&mut self,topic_name: TopicName, reliable: bool) -> Result<(), String> {
-        let full_topic_name = self.client.get_full_topic_name(&topic_name)?;
-
-        if !self.server.client_policy.can_create_topic(&self.client.info, &full_topic_name) {
+        if !self.server.policy.can_create_topic(&self.client.info, &topic_name) {
             let err_msg = format!("Client {} is not allowed to create topic {}", self.client.info.id, topic_name.as_str());
 
             self.client.record_violation(self.server.client_quotas.max_violations, "Topic creation not allowed");
@@ -637,30 +579,19 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
             return Err(err_msg);
         }
 
-        if self.server.client_quotas.max_topics > 0 {
-            let client_topics_count = self.server.topic_tree.lock().await.count_childrens_topics(&self.client.info.client_root_path);
-            if client_topics_count >= self.server.client_quotas.max_topics {
-                let err_msg = format!("Client {} has reached the maximum number of topics ({})", self.client.info.id, self.server.client_quotas.max_topics);
-
-                self.client.record_violation(self.server.client_quotas.max_violations, "Maximum number of topics exceeded");
-
-                return Err(err_msg);
-            }
-        }
-
-        if full_topic_name.depth() > self.server.client_quotas.max_depth {
-            let err_msg = format!("Topic {} exceeds the maximum depth ({})", full_topic_name.as_str(), self.server.client_quotas.max_depth);
+        if topic_name.depth() > self.server.client_quotas.max_depth {
+            let err_msg = format!("Topic {} exceeds the maximum depth ({})", topic_name.as_str(), self.server.client_quotas.max_depth);
 
             self.client.record_violation(self.server.client_quotas.max_violations, "Maximum topic depth exceeded");
 
             return Err(err_msg);
         }
 
-        self.server.create_topic(full_topic_name, reliable).await
+        self.server.create_topic(topic_name, reliable).await
     }
 
     async fn on_subscribe(&mut self, topic_filter: TopicFilter) -> std::result::Result<(), String> {
-        if !self.server.client_policy.can_subscribe(&self.client.info, &topic_filter) {
+        if !self.server.policy.can_subscribe(&self.client.info, &topic_filter) {
             let err_msg = format!("Client {} is not allowed to subscribe to topic {}", self.client.info.id, topic_filter.as_str());
 
             self.client.record_violation(self.server.client_quotas.max_violations, "Subscription not allowed");
@@ -697,7 +628,7 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
     }
 
     async fn on_unsubscribe(&mut self, topic_filter: TopicFilter) -> std::result::Result<(), String> {
-
+        
 
         if topic_filter.is_wildcard() {
             match self.server.topic_tree.lock().await.remove_wildcard_subscription(&topic_filter, self.client.info.id){
@@ -729,9 +660,7 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
 
     ///put the message in the inbox of the topic, if the topic exists, otherwise return an error
     async fn on_publish(&mut self, topic_name: TopicName, message: Vec<u8>) -> Result<(), String> {
-        let full_topic_name = self.client.get_full_topic_name(&topic_name)?;
-
-        if !self.server.client_policy.can_publish(&self.client.info, &full_topic_name) {
+        if !self.server.policy.can_publish(&self.client.info, &topic_name) {
             let err_msg = format!("Client {} is not allowed to publish to topic {}", self.client.info.id, topic_name.as_str());
 
             self.client.record_violation(self.server.client_quotas.max_violations, "Publish not allowed");
@@ -755,7 +684,91 @@ impl ClientMessageHandler for ClientMessageHandlerImpl {
             return Err(err_msg);
         }
 
-        self.server.publish(full_topic_name, message).await
+        self.server.publish(topic_name, message).await
+    }
+
+    async fn on_subscribe_client(&mut self, client_id: Uuid, topic_filter: TopicFilter) -> std::result::Result<(), String> {
+        if !self.server.policy.can_subscribe_client(&self.client.info, &topic_filter) {
+            let err_msg = format!("Client {} is not allowed to subscribe client {} to topic {}", self.client.info.id, client_id, topic_filter.as_str());
+
+            self.client.record_violation(self.server.client_quotas.max_violations, "Subscribe client not allowed");
+
+            return Err(err_msg);
+        }
+
+        let Some(client_to_subscribe) = self.server.get_client(&client_id).await else {
+            let err_msg = format!("Client {} does not exist", client_id);
+            return Err(err_msg);
+        };
+
+        if topic_filter.is_wildcard() {
+            match self.server.topic_tree.lock().await.add_wildcard_subscription(topic_filter.clone(), Arc::clone(&client_to_subscribe)) {
+                Ok(_) => {
+                    info!("Client {} subscribed to wildcard topic {}", client_to_subscribe.info.id, topic_filter.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Wildcard topic {} does not exist", topic_filter.as_str());
+                    Err(err_msg)
+                }
+            }
+        } else {
+            let topic_name = TopicName::new(topic_filter.as_str().to_string())
+                .map_err(|e| format!("Invalid topic name '{}': {}", topic_filter.as_str(), e))?;
+
+            match self.server.topic_tree.lock().await.subscribe(&topic_name, Arc::clone(&client_to_subscribe)) {
+                Ok(_) => {
+                    info!("Client {} subscribed to topic {}", client_to_subscribe.info.id, topic_name.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Topic {} does not exist", topic_name.as_str());
+                    Err(err_msg)
+                }
+            }
+        }
+    }
+
+    async fn on_unsubscribe_client(&mut self, client_id: Uuid, topic_filter: TopicFilter) -> std::result::Result<(), String> {
+        if !self.server.policy.can_unsubscribe_client(&self.client.info, &topic_filter) {
+            let err_msg = format!("Client {} is not allowed to unsubscribe client {} from topic {}", self.client.info.id, client_id, topic_filter.as_str());
+
+            self.client.record_violation(self.server.client_quotas.max_violations, "Unsubscribe client not allowed");
+
+            return Err(err_msg);
+        }
+
+        let Some(client_to_unsubscribe) = self.server.get_client(&client_id).await else {
+            let err_msg = format!("Client {} does not exist", client_id);
+            return Err(err_msg);
+        };
+
+        if topic_filter.is_wildcard() {
+            match self.server.topic_tree.lock().await.remove_wildcard_subscription(&topic_filter, client_to_unsubscribe.info.id){
+                Ok(_) => {
+                    info!("Client {} unsubscribed from wildcard topic {}", client_to_unsubscribe.info.id, topic_filter.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Wildcard topic {} does not exist", topic_filter.as_str());
+                    Err(err_msg)
+                }
+            }
+        } else {
+            let topic_name = TopicName::new(topic_filter.as_str().to_string())
+                .map_err(|e| format!("Invalid topic name '{}': {}", topic_filter.as_str(), e))?;
+
+            match self.server.topic_tree.lock().await.unsubscribe(&topic_name, client_to_unsubscribe.info.id) {
+                Ok(_) => {
+                    info!("Client {} unsubscribed from topic {}", client_to_unsubscribe.info.id, topic_name.as_str());
+                    Ok(())
+                }
+                Err(_) => {
+                    let err_msg = format!("Topic {} does not exist", topic_name.as_str());
+                    Err(err_msg)
+                }
+            }
+        }
     }
 }
 
@@ -783,7 +796,6 @@ mod tests {
 
     #[test]
     fn default_quotas_are_positive() {
-        assert!(DEFAULT_CLIENT_QUOTAS.max_topics > 0);
         assert!(DEFAULT_CLIENT_QUOTAS.max_depth > 0);
         assert!(DEFAULT_CLIENT_QUOTAS.max_message_size > 0);
         assert!(DEFAULT_CLIENT_QUOTAS.max_message_per_sec > 0);
@@ -804,5 +816,120 @@ mod tests {
                 assert!(count >= max_violations);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn trusted_client_mtls_e2e() {
+        use crate::client::{CliOpt, PSClient};
+
+        struct TrustedOnlyPolicy;
+        impl AccessPolicy for TrustedOnlyPolicy {
+            fn can_publish(&self, c: &ClientInfo, _: &TopicName) -> bool { c.trusted }
+            fn can_subscribe(&self, c: &ClientInfo, _: &TopicFilter) -> bool { c.trusted }
+            fn can_create_topic(&self, c: &ClientInfo, _: &TopicName) -> bool { c.trusted }
+            fn can_delete_topic(&self, c: &ClientInfo, _: &TopicName) -> bool { c.trusted }
+            fn can_subscribe_client(&self, c: &ClientInfo, _: &TopicFilter) -> bool { c.trusted }
+            fn can_unsubscribe_client(&self, c: &ClientInfo, _: &TopicFilter) -> bool { c.trusted }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("pubsub_mtls_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let (srv_cert, srv_key) = common::create_certificate(
+            Some(tmp.join("srv_cert.der")),
+            Some(tmp.join("srv_key.der")),
+        )
+        .unwrap();
+        let (trusted_cert, trusted_key) = common::create_certificate(
+            Some(tmp.join("trusted_cert.der")),
+            Some(tmp.join("trusted_key.der")),
+        )
+        .unwrap();
+        let (rogue_cert, rogue_key) = common::create_certificate(
+            Some(tmp.join("rogue_cert.der")),
+            Some(tmp.join("rogue_key.der")),
+        )
+        .unwrap();
+
+        let port = 44_650;
+        let mut server = PSServer::new();
+        let opts = ServOpt {
+            key: srv_key,
+            cert: srv_cert.clone(),
+            stateless_retry: false,
+            listen: ([127, 0, 0, 1], port).into(),
+            block: None,
+            connection_limit: None,
+            create_parent_topic: true,
+            trusted_client_certs: vec![trusted_cert.clone()],
+            client_quotas: None,
+            policy: Some(Arc::new(TrustedOnlyPolicy)),
+        };
+
+        let srv_handle = tokio::spawn(async move {
+            let _ = server.start(opts).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let url: url::Url = format!("https://127.0.0.1:{port}").parse().unwrap();
+
+        // 1. Client avec certificat autorisé (trusted) -> connexion + create_topic + subscribe + publish OK
+        let mut trusted_client = PSClient::new();
+        trusted_client
+            .create_and_connect(CliOpt {
+                url_server: url.clone(),
+                server_name: Some("localhost".into()),
+                cert: Some(srv_cert.clone()),
+                bind: ([127, 0, 0, 1], 0).into(),
+                client_cert: Some(trusted_cert),
+                client_key: Some(trusted_key),
+            })
+            .await
+            .expect("le client trusted doit pouvoir se connecter");
+
+        let t = TopicName::new("world/doors").unwrap();
+        let f = TopicFilter::new("world/#").unwrap();
+        trusted_client.create_topic(&t, true).await.unwrap();
+        trusted_client.subscribe(&f).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trusted_client.publish(&t, b"open".to_vec(), false).await.unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(2), trusted_client.recv(&t))
+            .await
+            .expect("le client trusted doit recevoir son message");
+        assert_eq!(received, b"open");
+
+        // 2. Joueur normal (sans certificat) -> connexion acceptée (client_auth_mandatory = false)
+        let mut player = PSClient::new();
+        player
+            .create_and_connect(CliOpt {
+                url_server: url.clone(),
+                server_name: Some("localhost".into()),
+                cert: Some(srv_cert.clone()),
+                bind: ([127, 0, 0, 1], 0).into(),
+                client_cert: None,
+                client_key: None,
+            })
+            .await
+            .expect("un joueur sans certificat doit pouvoir se connecter");
+
+        // 3. Intrus avec certificat NON listé -> rejeté dès le handshake TLS
+        let mut rogue = PSClient::new();
+        let rogue_res = rogue
+            .create_and_connect(CliOpt {
+                url_server: url,
+                server_name: Some("localhost".into()),
+                cert: Some(srv_cert),
+                bind: ([127, 0, 0, 1], 0).into(),
+                client_cert: Some(rogue_cert),
+                client_key: Some(rogue_key),
+            })
+            .await;
+        assert!(rogue_res.is_err(), "un certificat non autorisé doit être rejeté");
+
+        trusted_client.close();
+        player.close();
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
