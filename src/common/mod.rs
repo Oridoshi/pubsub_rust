@@ -87,6 +87,12 @@ impl PublishPayload {
     }
 }
 
+/// Filtre d'abonnement hiérarchique autorisant les wildcards `+` et `#`.
+///
+/// Utilisé uniquement pour `Subscribe` / `Unsubscribe` (jamais pour créer un topic ni publier) :
+/// - `+` correspond à exactement **un segment** (ex. `"client/+/pos"`).
+/// - `#` correspond à **zéro ou plusieurs segments** et n'est autorisé qu'en dernier segment (ex. `"meteo/#"` ou `"#"`).
+/// - Les autres règles de [`TopicName`] s'appliquent (longueur ≤ 256, profondeur ≤ 16, segments ≤ 64, pas de `.`, `..`, `\0` ni segment vide).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct TopicFilter(String);
 impl TopicFilter {
@@ -500,7 +506,10 @@ pub(crate) fn send_unreliable_message(connection: &Connection, data: Vec<u8>) ->
 /// # Examples
 ///
 /// ```no_run
-/// let (cert_path, key_path) = PSServer::create_certificate(None, None)?;
+/// # fn main() -> anyhow::Result<()> {
+/// let (cert_path, key_path) = pubsub::common::create_certificate(None, None)?;
+/// # Ok(())
+/// # }
 /// ```
 pub fn create_certificate(cert_path: Option<PathBuf>, key_path: Option<PathBuf>) -> anyhow::Result<(PathBuf, PathBuf)> {
     let default_dir = || -> anyhow::Result<PathBuf> {

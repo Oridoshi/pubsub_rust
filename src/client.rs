@@ -41,8 +41,9 @@ pub struct CliOpt {
     /// Adresse UDP locale sur laquelle lier le client (ex. `"[::]:0"` ou `"127.0.0.1:0"`).
     pub bind: SocketAddr,
 
-    /// Chemin vers le certificat du client à utiliser pour l'authentification (format DER). Si `None`, le client ne présente pas de certificat.
+    /// Chemin vers le certificat du client à utiliser pour l'authentification mTLS (format DER). Si `None`, le client se connecte sans certificat.
     pub client_cert: Option<PathBuf>,
+    /// Chemin vers la clé privée PKCS#8 du client correspondant à `client_cert` (format DER).
     pub client_key: Option<PathBuf>,
 }
 
@@ -53,10 +54,10 @@ type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 /// # Méthodes principales
 ///
 /// - [`PSClient::new`] : crée un client non connecté
-/// - [`PSClient::create_and_connect`] : établit la connexion QUIC avec les options [`CliOpt`]
+/// - [`PSClient::create_and_connect`] : établit la connexion QUIC (avec ou sans certificat client mTLS) via [`CliOpt`]
 /// - [`PSClient::create_topic`] : crée un topic fiable (stream) ou non fiable (datagramme)
-/// - [`PSClient::subscribe`] / [`PSClient::unsubscribe`] : gère les abonnements
-/// - [`PSClient::publish`] / [`PSClient::publish_unreliable`] : publie un message sur un topic
+/// - [`PSClient::subscribe`] / [`PSClient::unsubscribe`] : gère les abonnements par [`TopicFilter`] (exact ou wildcards `+` / `#`)
+/// - [`PSClient::publish`] / [`PSClient::publish_unreliable`] : publie un message binaire sur un topic
 /// - [`PSClient::recv`] / [`PSClient::try_recv`] : lit les messages reçus sur un topic
 /// - [`PSClient::close`] : ferme proprement la connexion QUIC
 ///
@@ -65,6 +66,7 @@ type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 /// Les logs sont émis via [`tracing`] (voir la documentation de la crate [`crate`] pour les activer).
 #[derive(Clone)]
 pub struct PSClient {
+    /// Identifiant unique (UUID v4) reçu du serveur dans le message `Welcome`.
     pub id: Option<Uuid>,
     pub topic_name: Option<TopicName>,
 

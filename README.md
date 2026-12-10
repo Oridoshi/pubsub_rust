@@ -2,34 +2,40 @@
 
 Bibliothèque Rust de **publication/abonnement** (pub/sub) asynchrone au-dessus de **QUIC**
 ([quinn](https://github.com/quinn-rs/quinn)), conçue pour être intégrée comme couche réseau
-dans un jeu multijoueur. Un serveur gère des *topics* ; des clients peuvent créer un topic,
-s'y abonner, y publier et recevoir des messages.
+dans un jeu multijoueur. Un serveur gère un arbre de *topics* hiérarchiques ; des clients (joueurs
+ou services de confiance authentifiés par certificat) peuvent créer des topics, s'y abonner
+(y compris par wildcards), publier des charges binaires arbitraires et recevoir des messages.
 
 ## Fonctionnalités
 
-- Transport **QUIC chiffré (TLS 1.3)** avec un flux bidirectionnel long par client
+- Transport **QUIC chiffré (TLS 1.3)** avec un flux bidirectionnel long par client et identifiant **UUID v4** attribué au handshake (`Welcome`)
+- **Topics hiérarchiques** (`TopicTree`, séparateur `/`, validation stricte via `TopicName`) et **abonnements par wildcards** `+` et `#` (`TopicFilter`, y compris pour les topics créés après l'abonnement)
 - Topics **fiables** (flux ordonné) ou **non fiables** (datagrammes QUIC), choisis à la création du topic
-- Chaîne de traitement par topic (`inbox_worker` → `outbox_worker`) via canaux `tokio::sync::mpsc` bornés avec contre-pression
+- Chaîne de traitement par topic (`inbox_worker` → `outbox_worker`) via canaux `tokio::sync::mpsc` bornés et fermeture ordonnée par sentinelle (`TopicEvent::Delete` → notification `TopicDelete` sans perte de messages en transit)
 - File d'envoi et tâche d'écriture dédiées par client : un abonné lent ne bloque pas les autres
-- Suppression automatique d'un topic lorsqu'il n'a plus d'abonnés
-- Réception asynchrone sans attente active côté client (`recv` via `tokio::sync::Notify`, ou `try_recv`)
-- Protocole binaire léger avec délimitation par longueur (4 octets big-endian + données)
-- Suite de **benchmarks** complète (micro-benchs Criterion, percentiles HDR et émulation de réseaux virtuels multi-clients)
+- **Contrôle d'accès (`AccessPolicy`)** unique et personnalisable (`AllowAllPolicy`, `DenyAllPolicy`, ou règle métier basée sur `ClientInfo::trusted`)
+- **Clients de confiance (mTLS par certificats épinglés)** : authentification optionnelle via une liste de certificats DER (`ServOpt::trusted_client_certs`), sans CA commune requise ; les joueurs sans certificat restent acceptés
+- **Quotas & protection anti-abus par client** (`ClientQuotas` : profondeur max, taille de message, débit `msg/s`, compteur de violations avec kick automatique)
+- Réception asynchrone sans attente active côté client (`recv` via `tokio::sync::Notify`, ou `try_recv`) avec support des charges binaires arbitraires
+- Protocole binaire directionnel (`ClientMessage` / `ServerMessage`) avec `request_id`, `Ack` / `Error`, et flag `ack` optionnel sur `Publish`
+- Suite de **benchmarks** complète (Criterion, percentiles HDR et émulation de réseaux virtuels multi-clients)
 
 ## Structure
 
 ```text
 pubsub/
 ├── src/
-│   ├── lib.rs             # point d'entrée de la bibliothèque (PSClient, PSServer)
-│   ├── common/mod.rs      # protocole (ClientMessage, ServerMessage, TopicName), framing, ALPN ("pubsub/1")
-│   ├── server.rs          # PSServer, ServOpt, gestion des topics et diffusion
-│   └── client.rs          # PSClient, CliOpt, envoi et réception (flux + datagrammes)
+│   ├── lib.rs             # point d'entrée & ré-exports (PSClient, PSServer, TopicName, TopicFilter, AccessPolicy…)
+│   ├── common/mod.rs      # protocole (ClientMessage, ServerMessage, TopicName, TopicFilter), framing, ALPN, create_certificate
+│   ├── topic_tree.rs      # arbre hiérarchique TopicTree, abonnements wildcards, fermeture ordonnée (start_closing / finish_closing)
+│   ├── access.rs          # ClientInfo, AccessPolicy (AllowAll / DenyAll), PinnedServiceCertVerifier (mTLS)
+│   ├── server.rs          # PSServer, ServOpt, ClientQuotas, RateLimiter, gestion des connexions et diffusion
+│   └── client.rs          # PSClient, CliOpt, envoi et réception (flux + datagrammes, mTLS optionnel)
 └── benches/
     ├── harness/
     │   ├── mod.rs         # démarrage serveur/client partagé pour les benchs
     │   └── netem.rs       # émulateur réseau UDP multi-clients (latence, gigue, pertes, débit)
-    ├── pubsub_bench.rs    # micro-benchs & débit Criterion (rapports HTML)
+    ├── pubsub_bench.rs    # latence & débit Criterion (rapports HTML)
     ├── latency_report.rs  # distribution de latence (p50, p90, p99, p99.9) en local
     └── netem_report.rs    # benchmarks sur réseaux émulés (LAN, Wi-Fi, WAN, 4G, dégradé)
 ```
@@ -38,7 +44,7 @@ pubsub/
 
 - Rust (édition **2024**)
 - Un certificat et une clé privée au format **DER** ou **PEM** côté serveur
-- Le certificat du serveur (`cert.der`) côté client
+- Le certificat du serveur (`cert.der`) côté client (et optionnellement un certificat/clé client pour les services de confiance)
 
 ## Démarrage rapide
 
@@ -47,7 +53,7 @@ pubsub/
 ### 1. Générer un certificat auto-signé (développement)
 
 ```rust
-let (cert_path, key_path) = PSServer::create_certificate(None, None)?;
+let (cert_path, key_path) = pubsub::common::create_certificate(None, None)?;
 ```
 
 Les fichiers sont créés dans le dossier local de données de l'application (sous-dossier `tls`).
@@ -56,10 +62,11 @@ La fonction ne les écrase jamais s'ils existent déjà. Le certificat généré
 ### 2. Lancer le serveur
 
 ```rust
+use std::sync::Arc;
 use pubsub::server::ServOpt;
-use pubsub::PSServer;
+use pubsub::{AllowAllPolicy, PSServer};
 
-let server = PSServer::new();
+let mut server = PSServer::new();
 server.start(ServOpt {
     key: key_path,
     cert: cert_path.clone(),
@@ -67,6 +74,10 @@ server.start(ServOpt {
     listen: "[::]:4433".parse()?,
     block: None,
     connection_limit: None,
+    create_parent_topic: true,
+    trusted_client_certs: vec![], // liste des cert.der des services de confiance
+    client_quotas: None,          // None = quotas par défaut
+    policy: Some(Arc::new(AllowAllPolicy)),
 }).await?;
 ```
 
@@ -74,8 +85,7 @@ server.start(ServOpt {
 
 ```rust
 use pubsub::client::CliOpt;
-use pubsub::common::TopicName;
-use pubsub::PSClient;
+use pubsub::{PSClient, TopicFilter, TopicName};
 
 let mut client = PSClient::new();
 client.create_and_connect(CliOpt {
@@ -83,17 +93,20 @@ client.create_and_connect(CliOpt {
     server_name: None,            // nom vérifié dans le certificat
     cert: Some(cert_path),        // certificat du serveur de confiance
     bind: "[::]:0".parse()?,
+    client_cert: None,            // Some(cert) + Some(key) pour un client de confiance (mTLS)
+    client_key: None,
 }).await?;
 
-// Créer un topic fiable, s'abonner et publier
-let chat = TopicName::new("chat").map_err(anyhow::Error::msg)?;
+// Créer un topic fiable, s'abonner (exact ou wildcard) et publier
+let chat = TopicName::new("game/chat").map_err(anyhow::Error::msg)?;
+let filter = TopicFilter::new("game/#").map_err(anyhow::Error::msg)?;
 client.create_topic(&chat, true).await?;
-client.subscribe(&chat).await?;
+client.subscribe(&filter).await?;
 // Le 3e argument (`ack`) indique si le serveur doit répondre par un Ack
 client.publish(&chat, b"Hello!".to_vec(), false).await?;
 
 // Pour un topic non fiable (datagramme QUIC) :
-// let pos = TopicName::new("positions").map_err(anyhow::Error::msg)?;
+// let pos = TopicName::new("game/positions").map_err(anyhow::Error::msg)?;
 // client.publish_unreliable(&pos, b"...".to_vec()).await?;
 
 // Lire le message reçu (attente asynchrone sans bloquer le CPU)
@@ -103,9 +116,34 @@ let msg = client.recv(&chat).await;
 // let maybe_msg = client.try_recv(&chat).await;
 
 // Se désabonner puis fermer proprement la connexion
-client.unsubscribe(&chat).await?;
+client.unsubscribe(&filter).await?;
 client.close();
 ```
+
+### Clients de confiance (mTLS) & `AccessPolicy`
+
+Pour distinguer un service de confiance (ex. serveur de jeu / `LocationServer`) d'un joueur anonyme :
+
+1. Générez une paire `(service_cert, service_key)` avec `pubsub::common::create_certificate(...)`.
+2. Ajoutez `service_cert` dans `ServOpt::trusted_client_certs` côté serveur, et passez `client_cert` / `client_key` dans `CliOpt` côté service.
+3. Implémentez une `AccessPolicy` unique qui s'appuie sur `client.trusted` :
+
+```rust
+use pubsub::{AccessPolicy, ClientInfo, TopicFilter, TopicName};
+
+struct GamePolicy;
+
+impl AccessPolicy for GamePolicy {
+    fn can_publish(&self, _c: &ClientInfo, _t: &TopicName) -> bool { true }
+    fn can_subscribe(&self, c: &ClientInfo, _f: &TopicFilter) -> bool { c.trusted }
+    fn can_create_topic(&self, c: &ClientInfo, _t: &TopicName) -> bool { c.trusted }
+    fn can_delete_topic(&self, c: &ClientInfo, _t: &TopicName) -> bool { c.trusted }
+    fn can_subscribe_client(&self, c: &ClientInfo, _f: &TopicFilter) -> bool { c.trusted }
+    fn can_unsubscribe_client(&self, c: &ClientInfo, _f: &TopicFilter) -> bool { c.trusted }
+}
+```
+
+Tout client présentant un certificat absent de `trusted_client_certs` est rejeté dès la poignée de main TLS 1.3 ; un joueur sans certificat est accepté avec `client.trusted == false`.
 
 ### Logs (optionnel)
 
@@ -132,30 +170,34 @@ $env:RUST_LOG="pubsub=debug"; cargo run
 
 ## Protocole
 
-Sur le flux fiable, chaque message est encadré ainsi : `[longueur : 4 octets big-endian][contenu]`
+ALPN : `pubsub-client/1`. Sur le flux fiable, chaque message est encadré ainsi : `[longueur : 4 octets big-endian][contenu]`
 (taille maximale : 1 Mo). Le contenu commence par un octet de commande :
 
 ### Client → Serveur (`ClientMessage`)
 
-| Octet | Commande    | Charge utile                                                            |
-|-------|-------------|-------------------------------------------------------------------------|
-| `0`   | CreateTopic | `request_id` (4 o) + nom du topic + `reliable` (`0`/`1`)                |
-| `1`   | Subscribe   | `request_id` (4 o) + nom du topic                                       |
-| `2`   | Unsubscribe | `request_id` (4 o) + nom du topic                                       |
-| `3`   | Publish     | `request_id` (4 o) + `ack` (`0`/`1`) + nom du topic + `\0` + données    |
+| Octet | Commande          | Charge utile                                                               |
+|-------|-------------------|----------------------------------------------------------------------------|
+| `0`   | CreateTopic       | `request_id` (4 o) + nom du topic + `reliable` (`0`/`1`)                   |
+| `1`   | Subscribe         | `request_id` (4 o) + filtre de topic (`TopicFilter`)                       |
+| `2`   | Unsubscribe       | `request_id` (4 o) + filtre de topic (`TopicFilter`)                       |
+| `3`   | Publish           | `request_id` (4 o) + `ack` (`0`/`1`) + nom du topic + `\0` + données       |
+| `4`   | SubscribeClient   | `request_id` (4 o) + `client_id` (UUID, 16 o) + filtre de topic            |
+| `5`   | UnsubscribeClient | `request_id` (4 o) + `client_id` (UUID, 16 o) + filtre de topic            |
 
 ### Serveur → Client (`ServerMessage`)
 
-| Octet | Message | Charge utile                                        |
-|-------|---------|-----------------------------------------------------|
-| `0`   | Welcome | `client_id` (`u64` big-endian, 8 o)                 |
-| `1`   | Ack     | `request_id` (4 o)                                  |
-| `2`   | Error   | `request_id` (4 o) + message d'erreur UTF-8         |
-| `3`   | Publish | nom du topic + `\0` + données                       |
+| Octet | Message     | Charge utile                                        |
+|-------|-------------|-----------------------------------------------------|
+| `0`   | Welcome     | `client_id` (UUID v4, 16 o)                         |
+| `1`   | Ack         | `request_id` (4 o)                                  |
+| `2`   | Error       | `request_id` (4 o) + message d'erreur UTF-8         |
+| `3`   | Publish     | nom du topic + `\0` + données binaires              |
+| `4`   | TopicDelete | nom du topic supprimé                               |
 
 - Les `request_id` sont encodés en `u32` big-endian (4 octets).
 - Sur `Publish`, si l'octet `ack` vaut `1`, le serveur répond par un `Ack(request_id)` ; s'il vaut `0`, aucun `Ack` n'est envoyé (les erreurs métier renvoient toujours `Error(request_id, ...)`).
-- Les noms de topic (`TopicName`) doivent être non vides et ne doivent pas contenir l'octet `\0`.
+- Les noms de topic (`TopicName`) utilisent `/` comme séparateur, longueur ≤ 256, profondeur ≤ 16, segments ≤ 64, sans segment vide, `.`, `..`, `\0`, `+` ni `#`.
+- Les filtres (`TopicFilter`) ajoutent `+` (un segment) et `#` (dernier segment uniquement, zéro ou plusieurs niveaux).
 - Les datagrammes (topics non fiables) transportent directement le contenu, sans préfixe de longueur, dans la limite de la taille maximale d'un datagramme QUIC (~1 200 octets).
 
 ## Benchmarks
@@ -193,17 +235,20 @@ cargo bench --bench netem_report -- --clients 10 # choisir le nombre de clients
 
 En cours de développement, en vue d'une intégration dans un jeu multijoueur.
 
-- [x] Serveur : connexions QUIC, gestion des topics, abonnements, diffusion fan-out
-- [x] Messages fiables (streams) et non fiables (datagrammes) côté serveur et client
-- [x] Client : méthodes dédiées (`create_topic`, `subscribe`, `unsubscribe`, `publish`, `publish_unreliable`), réception (`recv`, `try_recv`), fermeture (`close`)
-- [x] Réponses du serveur (`Ack` / `Error`) avec `request_id` et flag `ack` optionnel sur `Publish`
+- [x] Serveur : connexions QUIC, arbre hiérarchique `TopicTree`, fermeture ordonnée (`TopicDelete`), diffusion fan-out
+- [x] Messages fiables (streams) et non fiables (datagrammes) avec charges binaires arbitraires
+- [x] Wildcards d'abonnement (`+` et `#`) via `TopicFilter`
+- [x] Contrôle d'accès (`AccessPolicy`), quotas par client (`ClientQuotas`, `RateLimiter`) et kick progressif sur violations
+- [x] Authentification mTLS des clients de confiance par certificats épinglés (`PinnedServiceCertVerifier`)
+- [x] Protocole directionnel (`ClientMessage` / `ServerMessage`), `Welcome(Uuid)`, `Ack` / `Error`, `request_id` et flag `ack` optionnel sur `Publish`
+- [x] Tests unitaires (codec, `TopicName`, `TopicFilter`, `TopicTree`, `AccessPolicy`, quotas) et test d'intégration mTLS
 - [x] Suite de benchmarks (Criterion, histogrammes HDR, émulateur réseau multi-clients)
-- [ ] Corrélation `request_id` côté client (attendre le `Ack` / `Error` correspondant à une requête)
 - [ ] Refuser les `Publish` par datagramme sur un topic fiable
-- [ ] Supporter les charges binaires arbitraires côté client (actuellement validation UTF-8)
-- [ ] Tests automatisés de bout en bout
+- [ ] `PSServer::publish` non bloquant (`try_send` ou timeout)
+- [ ] Arrêt propre du serveur (`shutdown`)
+- [ ] Corrélation `request_id` côté client (attendre le `Ack` / `Error` correspondant à une requête)
 
 ## Sécurité
 
-`key.der` est une **clé privée** : ne la versionnez jamais (ajoutez-la au `.gitignore`)
-et ne la distribuez pas aux clients. Seul `cert.der` se partage.
+`key.der` (et toute clé privée de service) est une **clé privée** : ne la versionnez jamais (ajoutez-la au `.gitignore`)
+et ne la distribuez pas aux joueurs. Seul le certificat public `cert.der` se partage.

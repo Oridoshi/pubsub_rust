@@ -3,21 +3,36 @@ use uuid::Uuid;
 use crate::common::TopicFilter;
 use crate::TopicName;
 
+/// Métadonnées publiques d'un client connecté, transmises à [`AccessPolicy`].
 pub struct ClientInfo {
+    /// Identifiant unique (UUID v4) attribué par le serveur à la connexion.
     pub id: Uuid,
+    /// Adresse IP et port distant du client.
     pub remote_addr: SocketAddr,
+    /// `true` si le client a présenté un certificat présent dans `ServOpt::trusted_client_certs`.
     pub trusted: bool,
 }
 
+/// Politique de contrôle d'accès du serveur.
+///
+/// Implémentez ce trait pour définir vos règles métier (par exemple en distinguant les joueurs
+/// anonymes et les services de confiance via [`ClientInfo::trusted`]).
 pub trait AccessPolicy: Send + Sync {
+    /// Autorise ou refuse la publication sur `topic`.
     fn can_publish(&self, client: &ClientInfo, topic: &TopicName) -> bool;
+    /// Autorise ou refuse l'abonnement au filtre `topic` (exact ou wildcard).
     fn can_subscribe(&self, client: &ClientInfo, topic: &TopicFilter) -> bool;
+    /// Autorise ou refuse la création du topic `topic`.
     fn can_create_topic(&self, client: &ClientInfo, topic: &TopicName) -> bool;
+    /// Autorise ou refuse la suppression du topic `topic`.
     fn can_delete_topic(&self, client: &ClientInfo, topic: &TopicName) -> bool;
+    /// Autorise ou refuse d'abonner un autre client au filtre `topic`.
     fn can_subscribe_client(&self, client: &ClientInfo, topic: &TopicFilter) -> bool;
+    /// Autorise ou refuse de désabonner un autre client du filtre `topic`.
     fn can_unsubscribe_client(&self, client: &ClientInfo, topic: &TopicFilter) -> bool;
 }
 
+/// Politique permissive autorisant toutes les opérations (pratique en développement / benchmarks).
 pub struct AllowAllPolicy;
 
 impl AccessPolicy for AllowAllPolicy {
@@ -29,6 +44,7 @@ impl AccessPolicy for AllowAllPolicy {
     fn can_unsubscribe_client(&self, client: &ClientInfo, topic: &TopicFilter) -> bool { true }
 }
 
+/// Politique restrictive refusant toutes les opérations par défaut.
 pub struct DenyAllPolicy;
 
 impl AccessPolicy for DenyAllPolicy {

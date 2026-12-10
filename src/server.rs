@@ -77,10 +77,15 @@ impl Client {
     }
 }
 
+/// Limites de ressources et protection anti-abus appliquées par client.
 pub struct ClientQuotas {
+    /// Profondeur maximale autorisée pour un [`TopicName`] créé par un client.
     pub max_depth: usize,
+    /// Taille maximale en octets d'un message publié.
     pub max_message_size: usize,
+    /// Nombre maximal de messages publiés par seconde (fenêtre fixe de 1 s).
     pub max_message_per_sec: u32,
+    /// Nombre maximal de violations (accès refusé, quota dépassé) avant déconnexion forcée (kick).
     pub max_violations: u32,
 }
 
@@ -124,20 +129,25 @@ pub struct ServOpt {
     /// Si `true`, la création d'un topic parent est autorisée si le topic demandé n'existe pas.
     pub create_parent_topic: bool,
 
+    /// Liste des certificats clients (DER) reconnus comme clients de confiance (`ClientInfo::trusted = true`).
+    /// Si vide, l'authentification par certificat client est désactivée.
     pub trusted_client_certs: Vec<PathBuf>,
-
+    /// Quotas appliqués par client (`None` = quotas par défaut : profondeur 10, 1 Mo, 1000 msg/s, 10 violations).
     pub client_quotas: Option<Arc<ClientQuotas>>,
     /// Politique d'accès unique (implémentation de [`AccessPolicy`], vérifie `client.trusted` si besoin). Défaut : [`AllowAllPolicy`].
     pub policy: Option<Arc<dyn AccessPolicy>>,
 }
 
-/// Serveur pub/sub QUIC gérant les connexions clients, les topics et la diffusion des messages.
+/// Serveur pub/sub QUIC gérant les connexions clients, l'arbre de topics et la diffusion des messages.
 ///
 /// # Méthodes principales
 ///
-/// - [`PSServer::create_certificate`] : génère une paire certificat/clé auto-signée (dev)
+/// - [`crate::common::create_certificate`] : génère une paire certificat/clé auto-signée (dev)
 /// - [`PSServer::new`] : crée une instance de serveur
 /// - [`PSServer::start`] : démarre l'écoute QUIC avec les options [`ServOpt`]
+/// - [`PSServer::create_topic`] / [`PSServer::delete_topic`] : crée ou ferme proprement un topic (et ses enfants)
+/// - [`PSServer::publish`] : publie un message depuis l'application hôte
+/// - [`PSServer::subscribe_client`] / [`PSServer::unsubscribe_client`] : gère les abonnements d'un client côté serveur
 ///
 /// # Logs
 ///
