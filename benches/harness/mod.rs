@@ -5,10 +5,11 @@
 pub mod netem;
 
 use pubsub::client::CliOpt;
-use pubsub::server::ServOpt;
-use pubsub::{PSClient, PSServer};
+use pubsub::server::{ClientQuotas, ServOpt};
+use pubsub::{AllowAllPolicy, PSClient, PSServer, TopicFilter, TopicName};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Port dédié aux benchs (différent de celui de serv-test : 4433).
@@ -39,9 +40,9 @@ pub async fn start_server() -> (SocketAddr, PathBuf) {
     // explicitement, comme dans serv-test. L'erreur "déjà installé" est ignorée.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let (cert, key) = PSServer::create_certificate(None, None).expect("certificat");
+    let (cert, key) = pubsub::common::create_certificate(None, None).expect("certificat");
 
-    let server = PSServer::new();
+    let mut server = PSServer::new();
     let opts = ServOpt {
         key,
         cert: cert.clone(),
@@ -49,6 +50,15 @@ pub async fn start_server() -> (SocketAddr, PathBuf) {
         listen: ([127, 0, 0, 1], PORT).into(),
         block: None,
         connection_limit: None,
+        create_parent_topic: true,
+        trusted_client_certs: vec![],
+        client_quotas: Some(Arc::new(ClientQuotas {
+            max_depth: 16,
+            max_message_size: 1024 * 1024,
+            max_message_per_sec: u32::MAX,
+            max_violations: u32::MAX,
+        })),
+        policy: Some(Arc::new(AllowAllPolicy)),
     };
     tokio::spawn(async move {
         if let Err(e) = server.start(opts).await {
@@ -69,32 +79,37 @@ pub async fn connect_client(addr: SocketAddr, cert: PathBuf) -> PSClient {
             server_name: Some("localhost".into()), // le certificat auto-signé est émis pour "localhost"
             cert: Some(cert),
             bind: ([127, 0, 0, 1], 0).into(),
+            client_cert: None,
+            client_key: None,
         })
         .await
         .expect("connexion au serveur");
     client
 }
 
-/// Crée un topic, s'y abonne, et vérifie qu'un message fait bien l'aller-retour
-/// (si ce n'est pas le cas, mieux vaut planter ici que mesurer n'importe quoi).
+/// Crée un topic, s'y abonne, et vérifie l'aller-retour.
 pub async fn setup_topic(client: &PSClient, topic: &str, reliable: bool) {
-    client.create_topic(topic, reliable).await.unwrap();
-    client.subscribe(topic).await.unwrap();
+    let t = TopicName::new(topic).expect("topic valide");
+    let filter = TopicFilter::new(topic).expect("filtre valide");
+    client.create_topic(&t, reliable).await.unwrap();
+    client.subscribe(&filter).await.unwrap();
     roundtrip(client, topic, b"warmup", reliable).await;
 }
 
-/// Charge utile de `size` octets. Le client rejette l'UTF-8 invalide, donc on n'envoie que des 'x'.
+/// Charge utile de `size` octets.
 pub fn payload(size: usize) -> Vec<u8> {
     vec![b'x'; size]
 }
 
 pub async fn publish(client: &PSClient, topic: &str, payload: &[u8]) {
-    client.publish(topic, payload.to_vec()).await.expect("publish");
+    let t = TopicName::new(topic).expect("topic valide");
+    client.publish(&t, payload.to_vec(), false).await.expect("publish");
 }
 
 pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) {
+    let t = TopicName::new(topic).expect("topic valide");
     client
-        .publish_unreliable(topic, payload.to_vec())
+        .publish_unreliable(&t, payload.to_vec())
         .await
         .expect("publish_unreliable");
 }
@@ -103,9 +118,10 @@ pub async fn publish_unreliable(client: &PSClient, topic: &str, payload: &[u8]) 
 /// Attente active avec `yield_now` : on ne veut pas ajouter la granularité
 /// d'un `sleep` (~1 ms sous Windows) à des latences de l'ordre de 100 µs.
 pub async fn wait_one(client: &PSClient, topic: &str) -> Vec<u8> {
+    let t = TopicName::new(topic).expect("topic valide");
     let wait = async {
         loop {
-            if let Some(msg) = client.try_recv(topic).await {
+            if let Some(msg) = client.try_recv(&t).await {
                 return msg;
             }
             tokio::task::yield_now().await;

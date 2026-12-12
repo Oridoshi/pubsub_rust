@@ -15,7 +15,7 @@ mod harness;
 
 use harness::netem::{NetProfile, spawn_proxy};
 use hdrhistogram::Histogram;
-use pubsub::PSClient;
+use pubsub::{PSClient, TopicFilter, TopicName};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -144,32 +144,38 @@ async fn run_profile(
     }
     row.connect = t.elapsed();
 
-    let rel = format!("{name}_rel");
-    let dgr = format!("{name}_dgr");
+    let rel_name = format!("{name}_rel");
+    let dgr_name = format!("{name}_dgr");
+    let rel = TopicName::new(&rel_name).expect("topic valide");
+    let dgr = TopicName::new(&dgr_name).expect("topic valide");
+    let rel_full = rel.clone();
+    let dgr_full = dgr.clone();
+    let rel_filter = TopicFilter::new(&rel_name).expect("filtre valide");
+    let dgr_filter = TopicFilter::new(&dgr_name).expect("filtre valide");
     let mut seq = 0u64;
 
-    // --- 2) Création des topics par le client 0, puis confirmation avant les Subscribe ---
+    // --- 2) Création des topics dans le sous-arbre du client 0, puis confirmation avant les Subscribe ---
     // Sans cette confirmation, un Subscribe d'un autre client pourrait arriver avant CreateTopic.
-    for (topic, reliable) in [(&rel, true), (&dgr, false)] {
-        clients[0].create_topic(topic, reliable).await.unwrap();
-        clients[0].subscribe(topic).await.unwrap();
+    for (topic_rel, topic_filter, reliable) in [(&rel, &rel_filter, true), (&dgr, &dgr_filter, false)] {
+        clients[0].create_topic(topic_rel, reliable).await.unwrap();
+        clients[0].subscribe(topic_filter).await.unwrap();
     }
     seq += 1;
     publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
     assert!(
-        wait_seq(&clients[0], &rel, seq, Duration::from_secs(30)).await.is_some(),
+        wait_seq(&clients[0], &rel_full, seq, Duration::from_secs(30)).await.is_some(),
         "{name} : setup client 0 échoué"
     );
 
-    // Abonnement des N-1 autres clients en parallèle
+    // Abonnement des N-1 autres clients en parallèle (chemin complet)
     let mut sub_set = JoinSet::new();
     for c in clients.iter().skip(1) {
         let c = c.clone();
-        let rel = rel.clone();
-        let dgr = dgr.clone();
+        let rel_filter = rel_filter.clone();
+        let dgr_filter = dgr_filter.clone();
         sub_set.spawn(async move {
-            c.subscribe(&rel).await.unwrap();
-            c.subscribe(&dgr).await.unwrap();
+            c.subscribe(&rel_filter).await.unwrap();
+            c.subscribe(&dgr_filter).await.unwrap();
         });
     }
     while let Some(res) = sub_set.join_next().await {
@@ -183,7 +189,7 @@ async fn run_profile(
         seq += 1;
         publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
         let (_, failed) =
-            wait_all_seq(&clients, &rel, seq, Instant::now(), Duration::from_secs(5)).await;
+            wait_all_seq(&clients, &rel_full, seq, Instant::now(), Duration::from_secs(5)).await;
         if failed == 0 {
             all_ready = true;
             break;
@@ -195,7 +201,7 @@ async fn run_profile(
     for _ in 0..5 {
         seq += 1;
         publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
-        wait_all_seq(&clients, &rel, seq, Instant::now(), Duration::from_secs(15)).await;
+        wait_all_seq(&clients, &rel_full, seq, Instant::now(), Duration::from_secs(15)).await;
     }
 
     // --- 3) Latence des messages fiables (fan-out 1 -> N) ---
@@ -205,7 +211,7 @@ async fn run_profile(
         let start = Instant::now();
         publish_seq(&clients[0], &rel, seq, PAYLOAD, true).await;
         let (durations, failed) =
-            wait_all_seq(&clients, &rel, seq, start, Duration::from_secs(15)).await;
+            wait_all_seq(&clients, &rel_full, seq, start, Duration::from_secs(15)).await;
         for d in durations {
             h.saturating_record(d.as_nanos() as u64);
         }
@@ -221,7 +227,7 @@ async fn run_profile(
         let start = Instant::now();
         publish_seq(&clients[0], &dgr, seq, PAYLOAD, false).await;
         let (durations, lost) =
-            wait_all_seq(&clients, &dgr, seq, start, dgram_timeout).await;
+            wait_all_seq(&clients, &dgr_full, seq, start, dgram_timeout).await;
         for d in durations {
             h.saturating_record(d.as_nanos() as u64);
         }
@@ -237,7 +243,7 @@ async fn run_profile(
         seq += 1;
         publish_seq(&clients[0], &rel, seq, BURST_SIZE, true).await;
     }
-    if wait_all_count(&clients, &rel, first, BURST, Duration::from_secs(60)).await {
+    if wait_all_count(&clients, &rel_full, first, BURST, Duration::from_secs(60)).await {
         row.burst = Some(start.elapsed());
     }
 
@@ -255,11 +261,11 @@ async fn run_profile(
 // Messages numérotés et attentes parallèles sur N clients
 // ---------------------------------------------------------------------------
 
-async fn publish_seq(client: &PSClient, topic: &str, seq: u64, size: usize, reliable: bool) {
+async fn publish_seq(client: &PSClient, topic: &TopicName, seq: u64, size: usize, reliable: bool) {
     let mut payload = format!("{seq:010}").into_bytes();
     payload.resize(size.max(10), b'x');
     if reliable {
-        client.publish(topic, payload).await.expect("publish");
+        client.publish(topic, payload, false).await.expect("publish");
     } else {
         client
             .publish_unreliable(topic, payload)
@@ -273,7 +279,7 @@ fn seq_of(msg: &[u8]) -> u64 {
 }
 
 /// Attend le message numéro `seq` sur un client ; renvoie l'instant d'arrivée.
-async fn wait_seq(client: &PSClient, topic: &str, seq: u64, timeout: Duration) -> Option<Instant> {
+async fn wait_seq(client: &PSClient, topic: &TopicName, seq: u64, timeout: Duration) -> Option<Instant> {
     let wait = async {
         loop {
             let msg = client.recv(topic).await;
@@ -288,7 +294,7 @@ async fn wait_seq(client: &PSClient, topic: &str, seq: u64, timeout: Duration) -
 /// Attend `seq` sur tous les clients en parallèle ; renvoie les latences reçues et le nb d'échecs.
 async fn wait_all_seq(
     clients: &[PSClient],
-    topic: &str,
+    topic: &TopicName,
     seq: u64,
     start: Instant,
     timeout: Duration,
@@ -296,7 +302,7 @@ async fn wait_all_seq(
     let mut set = JoinSet::new();
     for c in clients {
         let c = c.clone();
-        let topic = topic.to_string();
+        let topic = topic.clone();
         set.spawn(async move { wait_seq(&c, &topic, seq, timeout).await });
     }
     let mut durations = Vec::with_capacity(clients.len());
@@ -313,7 +319,7 @@ async fn wait_all_seq(
 /// Attend `count` messages (>= `first`) sur chacun des clients en parallèle.
 async fn wait_all_count(
     clients: &[PSClient],
-    topic: &str,
+    topic: &TopicName,
     first: u64,
     count: u64,
     timeout: Duration,
@@ -321,7 +327,7 @@ async fn wait_all_count(
     let mut set = JoinSet::new();
     for c in clients {
         let c = c.clone();
-        let topic = topic.to_string();
+        let topic = topic.clone();
         set.spawn(async move {
             let wait = async {
                 let mut got = 0;

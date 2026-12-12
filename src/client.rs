@@ -1,63 +1,93 @@
 use std::{
-    ascii, fs, io,
+    fs, io,
     net::SocketAddr,
-    path::{self, Path, PathBuf},
-    str,
+    path::{PathBuf},
     sync::Arc,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::ToSocketAddrs;
 use anyhow::{Result, anyhow, bail};
-use rustls::pki_types::{CertificateDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{Connection, Endpoint, Incoming, RecvStream};
-use tracing::{error, info, info_span, Instrument};
+use quinn::{Connection, RecvStream};
+use tracing::{error, info};
 use url::Url;
+use uuid::Uuid;
 use crate::common;
-use crate::common::MessageHandler;
+use crate::common::{ServerMessageHandler, TopicFilter, TopicName};
 
 #[derive(Clone)]
 pub struct Topic {
-    name: String,
+    name: TopicName,
     inbox: VecDeque<Vec<u8>>,
 }
 
 struct Server {
     connection: Connection,
-    endpoint: Endpoint,
     send: tokio::sync::Mutex<quinn::SendStream>,
 }
 
+/// Options de connexion pour un [`PSClient`] via [`PSClient::create_and_connect`].
 pub struct CliOpt {
-    ///URL OF THE SERVER TO CONNECT TO
+    /// URL du serveur QUIC auquel se connecter (ex. `"https://localhost:4433"`).
     pub url_server: Url,
 
-    ///USE TO OVERRIDE THE HOSTNAME IN THE URL FOR CERTIFICATE VERIFICATION
+    /// Nom d'hôte de substitution utilisé pour vérifier le certificat TLS (par défaut, l'hôte de `url_server`).
     pub server_name: Option<String>,
 
-    ///CUSTOM CERTIFICATE AUTHORITY TO TRUST, IN DER FORMAT
+    /// Chemin vers le certificat du serveur à approuver (format DER). Si `None`, cherche le certificat local par défaut.
     pub cert: Option<PathBuf>,
 
-    ///ADDRESS TO BIND ON
+    /// Adresse UDP locale sur laquelle lier le client (ex. `"[::]:0"` ou `"127.0.0.1:0"`).
     pub bind: SocketAddr,
+
+    /// Chemin vers le certificat du client à utiliser pour l'authentification mTLS (format DER). Si `None`, le client se connecte sans certificat.
+    pub client_cert: Option<PathBuf>,
+    /// Chemin vers la clé privée PKCS#8 du client correspondant à `client_cert` (format DER).
+    pub client_key: Option<PathBuf>,
 }
 
-type Topics = Arc<tokio::sync::Mutex<HashMap<String, Topic>>>;
+type Topics = Arc<tokio::sync::Mutex<HashMap<TopicName, Topic>>>;
 
+/// Client pub/sub QUIC permettant de publier et recevoir des messages sur des topics.
+///
+/// # Méthodes principales
+///
+/// - [`PSClient::new`] : crée un client non connecté
+/// - [`PSClient::create_and_connect`] : établit la connexion QUIC (avec ou sans certificat client mTLS) via [`CliOpt`]
+/// - [`PSClient::create_topic`] : crée un topic fiable (stream) ou non fiable (datagramme)
+/// - [`PSClient::subscribe`] / [`PSClient::unsubscribe`] : gère les abonnements par [`TopicFilter`] (exact ou wildcards `+` / `#`)
+/// - [`PSClient::publish`] / [`PSClient::publish_unreliable`] : publie un message binaire sur un topic
+/// - [`PSClient::recv`] / [`PSClient::try_recv`] : lit les messages reçus sur un topic
+/// - [`PSClient::close`] : ferme proprement la connexion QUIC
+///
+/// # Logs
+///
+/// Les logs sont émis via [`tracing`] (voir la documentation de la crate [`crate`] pour les activer).
 #[derive(Clone)]
 pub struct PSClient {
+    /// Identifiant unique (UUID v4) reçu du serveur dans le message `Welcome`.
+    pub id: Option<Uuid>,
+    pub topic_name: Option<TopicName>,
+
     server: Option<Arc<Server>>,
+    /// Boîtes de réception locales indexées par nom de topic.
     pub topics: Topics,
     notify: Arc<tokio::sync::Notify>,
+
+    request_id: Arc<tokio::sync::Mutex<u32>>,
 }
 
 
 impl PSClient {
     pub fn new() -> Self {
         PSClient {
+            id: None,
+            topic_name: None,
             server: None,
             topics: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             notify: Arc::new(tokio::sync::Notify::new()),
+            request_id: Arc::new(tokio::sync::Mutex::new(0)),
         }
     }
 
@@ -95,10 +125,16 @@ impl PSClient {
         }
 
         //create the client configuration
-        let mut client_crypto = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        client_crypto.alpn_protocols = common::ALPN_PUBSUB.iter().map(|&x| x.into()).collect();
+        let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+        let mut client_crypto = match (&options.client_cert, &options.client_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let cert_chain = vec![CertificateDer::from(fs::read(cert_path)?)];
+                let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(fs::read(key_path)?));
+                builder.with_client_auth_cert(cert_chain, key)?
+            }
+            _ => builder.with_no_client_auth(),
+        };
+        client_crypto.alpn_protocols = common::ALPN_PUBSUB_CLIENT.iter().map(|&x| x.into()).collect();
 
         let client_config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
         let mut endpoint = quinn::Endpoint::client(options.bind)?;
@@ -112,22 +148,31 @@ impl PSClient {
 
         info!("Connected to {} at {}", cert_name, remote);
 
-        let (mut send, mut recv) = conn
-            .open_bi()
+        let (send, mut recv) = conn
+            .accept_bi()
             .await
-            .map_err(|e| anyhow!("Failed to open stream: {}", e))?;
+            .map_err(|e| anyhow!("Failed to accept stream: {}", e))?;
 
-        //SI BESOIN INFO AU CLIENT SUR LE SERVEUR, ON PEUT LUI ENVOYER ICI, AVANT DE LANCER LA READ_LOOP
+        //receive the welcome message from the server
+        let Some(data) = common::read_message(&mut recv).await? else {
+            bail!("Connexion fermée avant réception du Welcome");
+        };
+        let common::ServerMessage::Welcome(id) =
+            common::ServerMessage::deserialize(&data).map_err(|e| anyhow!(e))?
+        else {
+            bail!("Premier message attendu : Welcome");
+        };
+        self.id = Some(id);
+        info!("Received Welcome message with id: {}", id);
 
         //store the server connection and endpoint in the PSClient struct
         let server = Arc::new(Server {
             connection: conn.clone(),
-            endpoint,
             send: tokio::sync::Mutex::new(send),
         });
         self.server = Some(Arc::clone(&server));
 
-        let handler = ClientMessageHandler {
+        let handler = ServerMessageHandlerImpl {
             client: self.clone(),
             server: Arc::clone(&server),
         };
@@ -148,25 +193,25 @@ impl PSClient {
         Ok(())
     }
 
-    async fn read_loop(handler: &ClientMessageHandler, recv: &mut RecvStream) -> Result<()> {
+    async fn read_loop(handler: &ServerMessageHandlerImpl, recv: &mut RecvStream) -> Result<()> {
         let id = handler.server.connection.stable_id();
         loop {
             let Some(data) = common::read_message(recv).await? else {
                 info!("client {id} closed its stream");
                 return Ok(());
             };
-            let msg = common::PubSubMessage::deserialize(&data).map_err(|e| anyhow!(e))?;
+            let msg = common::ServerMessage::deserialize(&data).map_err(|e| anyhow!(e))?;
             msg.handle_message(handler).await.map_err(|e| anyhow!(e))?;
         }
     }
 
-    async fn read_loop_dgram(conn: Connection, handler: &ClientMessageHandler) -> Result<()> {
+    async fn read_loop_dgram(conn: Connection, handler: &ServerMessageHandlerImpl) -> Result<()> {
         loop {
             match conn.read_datagram().await {
                 Ok(bytes) => {
-                    match common::PubSubMessage::deserialize(&bytes) {
+                    match common::ServerMessage::deserialize(&bytes) {
                         // seul Publish a du sens en datagramme
-                        Ok(msg @ common::PubSubMessage::Publish(..)) => {
+                        Ok(msg @ common::ServerMessage::Publish(..)) => {
                             if let Err(e) = msg.handle_message(handler).await {
                                 error!("datagramme refusé : {e}");
                             }
@@ -184,12 +229,12 @@ impl PSClient {
     }
 
     /// Retire et renvoie le plus ancien message reçu sur `topic` (None si l'inbox est vide).
-    pub async fn try_recv(&self, topic: &str) -> Option<Vec<u8>> {
+    pub async fn try_recv(&self, topic: &TopicName) -> Option<Vec<u8>> {
         self.topics.lock().await.get_mut(topic)?.inbox.pop_front()
     }
 
     /// Attend et retire le plus ancien message reçu sur `topic` (sans attente active).
-    pub async fn recv(&self, topic: &str) -> Vec<u8> {
+    pub async fn recv(&self, topic: &TopicName) -> Vec<u8> {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -208,7 +253,7 @@ impl PSClient {
         }
     }
 
-    async fn send_message(&self, message: common::PubSubMessage) -> Result<()> {
+    async fn send_message(&self, message: common::ClientMessage) -> Result<()> {
         if let Some(server) = &self.server {
             let data = message.serialize();
             let mut send = server.send.lock().await;
@@ -219,7 +264,7 @@ impl PSClient {
         }
     }
     
-    async fn send_unreliable_message(&self, message: common::PubSubMessage) -> Result<()> {
+    async fn send_unreliable_message(&self, message: common::ClientMessage) -> Result<()> {
         if let Some(server) = &self.server {
             let data = message.serialize();
             common::send_unreliable_message(&server.connection, data)?;
@@ -229,60 +274,100 @@ impl PSClient {
         }
     }
     
-    pub async fn publish(&self, topic: &str, data: Vec<u8>) -> Result<()> {
-        self.send_message(common::PubSubMessage::Publish(topic.to_string(), data)).await
+    pub async fn publish(&self, topic_name: &TopicName, data: Vec<u8>, ack: bool) -> Result<()> {
+        let request_id = {
+            let mut id_lock = self.request_id.lock().await;
+            *id_lock += 1;
+            *id_lock
+        };
+        let payload = common::PublishPayload {
+            topic: topic_name.clone(),
+            data,
+        };
+
+        self.send_message(common::ClientMessage::Publish(request_id, ack, payload)).await
     }
     
-    pub async fn publish_unreliable(&self, topic: &str, data: Vec<u8>) -> Result<()> {
-        self.send_unreliable_message(common::PubSubMessage::Publish(topic.to_string(), data)).await
+    pub async fn publish_unreliable(&self, topic_name: &TopicName, data: Vec<u8>) -> Result<()> {
+        let request_id = {
+            let mut id_lock = self.request_id.lock().await;
+            *id_lock += 1;
+            *id_lock
+        };
+        let payload = common::PublishPayload {
+            topic: topic_name.clone(),
+            data,
+        };
+
+        self.send_unreliable_message(common::ClientMessage::Publish(request_id, false, payload)).await
     }
     
-    pub async fn create_topic(&self, topic: &str, reliable: bool) -> Result<()> {
-        self.send_message(common::PubSubMessage::CreateTopic(topic.to_string(), reliable)).await
+    pub async fn create_topic(&self, topic_name: &TopicName, reliable: bool) -> Result<()> {
+        let request_id = {
+            let mut id_lock = self.request_id.lock().await;
+            *id_lock += 1;
+            *id_lock
+        };
+        self.send_message(common::ClientMessage::CreateTopic(request_id, topic_name.clone(), reliable)).await
     }
     
-    pub async fn subscribe(&self, topic: &str) -> Result<()> {
-        self.send_message(common::PubSubMessage::Subscribe(topic.to_string())).await
+    pub async fn subscribe(&self, topic_filter: &TopicFilter) -> Result<()> {
+        let request_id = {
+            let mut id_lock = self.request_id.lock().await;
+            *id_lock += 1;
+            *id_lock
+        };
+        self.send_message(common::ClientMessage::Subscribe(request_id, topic_filter.clone())).await
     }
     
-    pub async fn unsubscribe(&self, topic: &str) -> Result<()> {
-        self.send_message(common::PubSubMessage::Unsubscribe(topic.to_string())).await
+    pub async fn unsubscribe(&self, topic_filter: &TopicFilter) -> Result<()> {
+        let request_id = {
+            let mut id_lock = self.request_id.lock().await;
+            *id_lock += 1;
+            *id_lock
+        };
+        self.send_message(common::ClientMessage::Unsubscribe(request_id, topic_filter.clone())).await
     }
 }
 
 #[derive(Clone)]
-struct ClientMessageHandler {
+struct ServerMessageHandlerImpl {
     client: PSClient,
     server: Arc<Server>,
 }
 
-impl MessageHandler for ClientMessageHandler {
+impl ServerMessageHandler for ServerMessageHandlerImpl {
+    async fn on_ack(&self, request_id: u32) -> std::result::Result<(), String> {
+        info!("Received ACK for request ID: {}", request_id);
+        Ok(())
+    }
+
+    async fn on_error(&self, request_id: u32, topic: String) -> std::result::Result<(), String> {
+        error!("Received error for request ID: {}, topic: {}", request_id, topic);
+        Ok(())
+    }
+
     ///print the message received from the server
-    async fn on_create_topic(&self, topic: String, reliable: bool) -> std::result::Result<(), String> {
-        info!("Topic created: {} (reliable: {})", topic, reliable);
-        Ok(())
-    }
 
-    async fn on_subscribe(&self, topic: String) -> std::result::Result<(), String> {
-        info!("Subscribed to topic: {}", topic);
-        Ok(())
-    }
 
-    async fn on_unsubscribe(&self, topic: String) -> std::result::Result<(), String> {
-        info!("Unsubscribed from topic: {}", topic);
-        Ok(())
-    }
-
-    async fn on_publish(&self, topic: String, message: Vec<u8>) -> std::result::Result<(), String> {
-        let data = String::from_utf8(message.clone()).map_err(|e| format!("Invalid UTF-8 message: {}", e))?;
-        info!("Received message on topic {}: {}", topic, data);
+    async fn on_publish(&self, topic: TopicName, message: Vec<u8>) -> std::result::Result<(), String> {
+        info!("Received {} bytes on topic {}", message.len(), topic.as_str());
 
         self.client.topics.lock().await.entry(topic.clone()).or_insert(Topic {
             name: topic.clone(),
             inbox: VecDeque::new(),
-        }).inbox.push_back(message.clone());
+        }).inbox.push_back(message);
         self.client.notify.notify_waiters();
 
         Ok(())
-    }//TODO: a tester dans prog test, pour voir si le message est bien reçu et stocké dans l'inbox du topic
+    }
+
+    async fn on_topic_delete(&self, topic: TopicName) -> std::result::Result<(), String> {
+        info!("Received topic delete for topic {}", topic.as_str());
+
+        self.client.topics.lock().await.remove(&topic);
+        self.client.notify.notify_waiters();
+
+        Ok(())
+    }
 }

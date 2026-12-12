@@ -8,13 +8,21 @@
 //!
 //! ```no_run
 //! tracing_subscriber::fmt()
-//!     .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-//!     .init();
+//!        .with_env_filter(
+//!            tracing_subscriber::EnvFilter::try_from_default_env()
+//!                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+//!        )
+//!        .init();
 //! ```
 
-pub mod common;           // privé : interne à la lib
-pub mod client;       // public : utilisable de l'extérieur
+
+pub mod common;
+pub mod client;
 pub mod server;
+mod topic_tree;
+mod access;
 
 pub use client::PSClient;
 pub use server::PSServer;
+pub use access::{ClientInfo, AccessPolicy, AllowAllPolicy, DenyAllPolicy};
+pub use common::{TopicName, TopicFilter, create_certificate};
