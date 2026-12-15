@@ -246,6 +246,32 @@ impl PSClient {
         }
     }
 
+    /// Renvoie tous les messages reçus sur tous les topics depuis le dernier appel.
+    pub async fn receive_messages(&self) -> Vec<(TopicName, Vec<u8>)> {
+        let mut messages = Vec::new();
+        let mut topics = self.topics.lock().await;
+        for (topic_name, topic) in topics.iter_mut() {
+            while let Some(message) = topic.inbox.pop_front() {
+                messages.push((topic_name.clone(), message));
+            }
+        }
+        messages
+    }
+
+    /// renvoie tout les messages reçus par rapport à un topic filter
+    pub async fn receive_messages_by_filter(&self, topic_filter: &TopicFilter) -> Vec<(TopicName, Vec<u8>)> {
+        let mut messages = Vec::new();
+        let mut topics = self.topics.lock().await;
+        for (topic_name, topic) in topics.iter_mut() {
+            if topic_filter.matches(topic_name) {
+                while let Some(message) = topic.inbox.pop_front() {
+                    messages.push((topic_name.clone(), message));
+                }
+            }
+        }
+        messages
+    }
+
     /// Ferme proprement la connexion QUIC (arrête les tâches de lecture associées).
     pub fn close(&self) {
         if let Some(server) = &self.server {
