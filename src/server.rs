@@ -155,13 +155,10 @@ pub struct ServOpt {
 #[derive(Clone)]
 pub struct PSServer {
     topic_tree: Arc<tokio::sync::Mutex<TopicTree>>, //hashmap of topics with name as key and topic as value
-    default_client_topic_path: TopicName,
     clients: Clients,
     client_quotas: Arc<ClientQuotas>,
     policy: Arc<dyn AccessPolicy>,
 }
-
-const DEFAULT_CLIENT_TOPIC_PATH: &str = "client";
 const DEFAULT_CLIENT_QUOTAS: ClientQuotas = ClientQuotas {
     max_depth: 10,
     max_message_size: 1024 * 1024, // 1 MB
@@ -177,7 +174,6 @@ impl PSServer {
     pub fn new() -> Self {
         PSServer {
             topic_tree: Arc::new(tokio::sync::Mutex::new(TopicTree::new(Some(true)))),
-            default_client_topic_path: TopicName::new(DEFAULT_CLIENT_TOPIC_PATH).unwrap(), // default topic path for clients to subscribe to, can be changed later
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             client_quotas: Arc::new(DEFAULT_CLIENT_QUOTAS),
             policy: default_client_policy(),
@@ -219,8 +215,6 @@ impl PSServer {
 
         //topic setting
         self.topic_tree.lock().await.set_create_parent(options.create_parent_topic);
-        let _ = self.create_topic(self.default_client_topic_path.clone(), true).await;
-
         self.client_quotas = options.client_quotas.unwrap_or_else(|| Arc::new(DEFAULT_CLIENT_QUOTAS));
 
         //policy
